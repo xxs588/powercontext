@@ -1,0 +1,86 @@
+# Copyright (c) 2026 OceanBase.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from powercontext_eval_knowledge_base_rag.adapters.dureader_retrieval import DuReaderRetrievalAdapter
+from powercontext_eval_knowledge_base_rag.config import DatasetConfig
+
+
+def _write_fixture(root: Path) -> Path:
+    (root / "corpus").mkdir(parents=True)
+    (root / "queries").mkdir()
+    (root / "data").mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "_id": ["d1", "d2", "d3", "d4", "d5"],
+                "text": ["一", "二", "三", "四", "五"],
+                "title": ["", "", "", "", ""],
+            }
+        ),
+        root / "corpus/dev-00000-of-00001.parquet",
+    )
+    pq.write_table(
+        pa.table({"_id": ["q1", "q2", "q3"], "text": ["问题一", "问题二", "问题三"]}),
+        root / "queries/dev-00000-of-00001.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "query-id": ["q1", "q1", "q2", "q3"],
+                "corpus-id": ["d1", "d2", "d3", "d4"],
+                "score": [1, 1, 1, 1],
+            }
+        ),
+        root / "data/dev-00000-of-00001.parquet",
+    )
+    return root
+
+
+def test_prepare_maps_parquet_to_shared_contract(tmp_path: Path) -> None:
+    prepared = DuReaderRetrievalAdapter().prepare(
+        DatasetConfig(adapter="dureader_retrieval"),
+        work_dir=tmp_path / "work",
+        source_dir=_write_fixture(tmp_path / "raw"),
+    )
+
+    assert prepared.dataset_name == "DuRetrieval"
+    assert len(prepared.documents) == 5
+    assert prepared.documents[0].relative_path == "documents/d1.txt"
+    assert prepared.documents[0].content_bytes == "一".encode()
+    assert prepared.documents[0].title is None
+    assert prepared.questions[0].reference_doc_ids == ["d1", "d2"]
+    assert prepared.questions[0].metadata["relevance_grades"] == {"d1": 1, "d2": 1}
+    assert prepared.sampling["relevance_score_rule"] == "score == 1"
+
+
+def test_query_sampling_keeps_all_positives_and_is_reproducible(tmp_path: Path) -> None:
+    raw = _write_fixture(tmp_path / "raw")
+    config = DatasetConfig(adapter="dureader_retrieval", sample_queries=2, background_pool_size=1, seed=42)
+    adapter = DuReaderRetrievalAdapter()
+    first = adapter.prepare(config, work_dir=tmp_path / "work-1", source_dir=raw)
+    second = adapter.prepare(config, work_dir=tmp_path / "work-2", source_dir=raw)
+
+    assert [doc.doc_id for doc in first.documents] == [doc.doc_id for doc in second.documents]
+    assert [question.query_id for question in first.questions] == [question.query_id for question in second.questions]
+    selected_doc_ids = {doc.doc_id for doc in first.documents}
+    for question in first.questions:
+        assert set(question.reference_doc_ids) <= selected_doc_ids
+    assert first.sampling["background_pool_size"] == 1
