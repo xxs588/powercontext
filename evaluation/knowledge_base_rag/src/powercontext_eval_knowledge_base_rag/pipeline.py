@@ -1,0 +1,645 @@
+# Copyright (c) 2026 OceanBase.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""End-to-end ``prepare`` / ``run`` / chunk-inspection orchestration pipeline."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import subprocess
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from powercontext_eval_knowledge_base_rag.adapters.base import PreparedDataset, get_adapter, sha256_bytes
+from powercontext_eval_knowledge_base_rag.client import ImportTimeoutError, KnowledgeBaseAPIError, KnowledgeBaseClient
+from powercontext_eval_knowledge_base_rag.config import EvalConfig
+from powercontext_eval_knowledge_base_rag.models import (
+    IngestFailure,
+    IngestMappingEntry,
+    RetrievalHit,
+    RetrievalTrace,
+    RunManifest,
+    load_manifest_json,
+    load_questions_jsonl,
+    write_manifest_json,
+    write_questions_jsonl,
+    write_traces_jsonl,
+)
+
+
+class CorpusIndexEntry(BaseModel):
+    """On-disk index entry for one prepared corpus document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(min_length=1)
+    relative_path: str = Field(min_length=1)
+    title: str | None = None
+    sha256: str = Field(min_length=1)
+    byte_size: int = Field(ge=0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RunSummary(BaseModel):
+    """Concise summary returned by ``run_evaluation``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scope_id: str
+    space_scope_id: str | None = None
+    total_documents: int
+    ingested_documents: int
+    failed_documents: int
+    total_traces: int
+    chunk_stats: dict[str, Any] = Field(default_factory=dict)
+    trace_path: str
+    manifest_path: str
+
+
+def _safe_corpus_path(corpus_root: Path, relative_path: str) -> Path:
+    resolved_root = corpus_root.resolve()
+    target = (resolved_root / relative_path).resolve()
+    if resolved_root not in target.parents:
+        raise ValueError(f"Unsafe relative_path outside corpus directory: {relative_path!r}")
+    return target
+
+
+def _write_corpus_index_jsonl(entries: Sequence[CorpusIndexEntry], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for entry in entries:
+            handle.write(json.dumps(entry.model_dump(mode="json"), ensure_ascii=False))
+            handle.write("\n")
+
+
+def _load_corpus_index_jsonl(path: Path) -> list[CorpusIndexEntry]:
+    entries: list[CorpusIndexEntry] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                entries.append(CorpusIndexEntry.model_validate_json(line))
+            except Exception as exc:
+                raise ValueError(f"Invalid corpus index entry at {path}:{line_no}: {exc}") from exc
+    return entries
+
+
+def _detect_git_commit() -> str | None:
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except OSError:
+        return None
+    if completed.returncode != 0:
+        return None
+    commit = completed.stdout.strip()
+    return commit or None
+
+
+def _percentile(sorted_values: Sequence[float], pct: float) -> float:
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return float(sorted_values[0])
+    idx = (len(sorted_values) - 1) * pct
+    lo = math.floor(idx)
+    hi = math.ceil(idx)
+    if lo == hi:
+        return float(sorted_values[lo])
+    return float(sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * (idx - lo))
+
+
+def _distribution_stats(values: Sequence[int | float]) -> dict[str, float]:
+    if not values:
+        return {}
+    ordered = sorted(float(v) for v in values)
+    return {
+        "count": float(len(ordered)),
+        "min": ordered[0],
+        "mean": sum(ordered) / len(ordered),
+        "p50": _percentile(ordered, 0.50),
+        "p90": _percentile(ordered, 0.90),
+        "max": ordered[-1],
+    }
+
+
+def _dataset_fingerprint(manifest: RunManifest, config: EvalConfig) -> str:
+    payload = {
+        "dataset_name": manifest.dataset_name,
+        "dataset_sha256": manifest.dataset_sha256,
+        "sampling": manifest.sampling,
+        "chunking": config.knowledge_base.chunking.model_dump(mode="json")
+        if config.knowledge_base.chunking is not None
+        else None,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def prepare_dataset(
+    config: EvalConfig,
+    work_dir: Path,
+    *,
+    source_dir: Path | None = None,
+) -> PreparedDataset:
+    """Download/validate/normalize a dataset and persist corpus, questions, and manifest."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    adapter = get_adapter(config.dataset.adapter)
+    prepared = adapter.prepare(config.dataset, work_dir=work_dir, source_dir=source_dir)
+
+    corpus_root = work_dir / "corpus"
+    corpus_root.mkdir(parents=True, exist_ok=True)
+
+    index_entries: list[CorpusIndexEntry] = []
+    for doc in prepared.documents:
+        out_path = _safe_corpus_path(corpus_root, doc.relative_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(doc.content_bytes)
+        index_entries.append(
+            CorpusIndexEntry(
+                doc_id=doc.doc_id,
+                relative_path=doc.relative_path,
+                title=doc.title,
+                sha256=sha256_bytes(doc.content_bytes),
+                byte_size=len(doc.content_bytes),
+                metadata=dict(doc.metadata),
+            )
+        )
+
+    _write_corpus_index_jsonl(index_entries, work_dir / "corpus_index.jsonl")
+    write_questions_jsonl(prepared.questions, work_dir / "questions.jsonl")
+
+    manifest = RunManifest(
+        git_commit=_detect_git_commit(),
+        dataset_name=prepared.dataset_name,
+        dataset_version=prepared.dataset_version,
+        dataset_sha256=dict(prepared.dataset_sha256),
+        dataset_license=prepared.dataset_license,
+        sampling=dict(prepared.sampling),
+        total_documents=len(prepared.documents),
+        retrieval=config.retrieval.model_dump(mode="json"),
+    )
+    write_manifest_json(manifest, work_dir / "manifest.json")
+    return prepared
+
+
+def _extract_hit_document_id(raw_hit: Mapping[str, Any]) -> str | None:
+    doc_ref = raw_hit.get("document")
+    if isinstance(doc_ref, Mapping):
+        artifact_id = doc_ref.get("artifact_id")
+        if artifact_id:
+            return str(artifact_id)
+    doc_id = raw_hit.get("document_id")
+    return str(doc_id) if doc_id else None
+
+
+def _build_hit_delivered_context(raw_hit: Mapping[str, Any]) -> str:
+    """Assemble one hit's delivered context verbatim from ``POST /retrieve`` payload fields."""
+    segments: list[str] = []
+    seen_chunk_ids: set[str] = set()
+
+    primary_chunk_id = raw_hit.get("chunk_id")
+    primary_text = str(raw_hit.get("text") or "")
+    if primary_text:
+        segments.append(primary_text)
+        if primary_chunk_id:
+            seen_chunk_ids.add(str(primary_chunk_id))
+
+    # Same-section expansion (`expand_section=True`).
+    expanded_chunks = raw_hit.get("expanded_chunks")
+    if isinstance(expanded_chunks, list):
+        for chunk in expanded_chunks:
+            if not isinstance(chunk, Mapping):
+                continue
+            cid = str(chunk.get("chunk_id") or "")
+            text = str(chunk.get("text") or "")
+            if text and (not cid or cid not in seen_chunk_ids):
+                segments.append(text)
+                if cid:
+                    seen_chunk_ids.add(cid)
+
+    # Same-document match expansion (`expand_document=True`).
+    doc_matches = raw_hit.get("document_matches")
+    if isinstance(doc_matches, list):
+        for match in doc_matches:
+            if not isinstance(match, Mapping):
+                continue
+            cid = str(match.get("chunk_id") or "")
+            text = str(match.get("text") or "")
+            if text and (not cid or cid not in seen_chunk_ids):
+                segments.append(text)
+                if cid:
+                    seen_chunk_ids.add(cid)
+
+    # Bounded link expansion (`expand_links`).
+    related_links = raw_hit.get("related_links")
+    if isinstance(related_links, list):
+        for link in related_links:
+            if not isinstance(link, Mapping):
+                continue
+            snippet = str(link.get("snippet") or link.get("text") or "").strip()
+            if snippet:
+                segments.append(snippet)
+
+    return "\n\n".join(segments)
+
+
+def assemble_delivered_contexts(
+    raw_hits: Sequence[Mapping[str, Any]],
+    *,
+    doc_id_map: Mapping[str, str],
+    context_max_chars: int | None = None,
+) -> tuple[list[RetrievalHit], list[str], list[str]]:
+    """Convert raw ``/retrieve`` hits into trace hits, deduplicated doc IDs, and delivered contexts."""
+    parsed_hits: list[RetrievalHit] = []
+    deduped_doc_ids: list[str] = []
+    seen_doc_ids: set[str] = set()
+    delivered_contexts: list[str] = []
+    remaining_chars = context_max_chars
+
+    for raw_hit in raw_hits:
+        server_doc_id = _extract_hit_document_id(raw_hit)
+        rel_path = str(raw_hit["relative_path"]) if raw_hit.get("relative_path") else None
+        logical_doc_id: str | None = None
+        if server_doc_id and server_doc_id in doc_id_map:
+            logical_doc_id = doc_id_map[server_doc_id]
+        elif rel_path and rel_path in doc_id_map:
+            logical_doc_id = doc_id_map[rel_path]
+        elif raw_hit.get("doc_id"):
+            logical_doc_id = str(raw_hit["doc_id"])
+        elif server_doc_id:
+            logical_doc_id = server_doc_id
+        elif rel_path:
+            logical_doc_id = rel_path
+
+        if logical_doc_id and logical_doc_id not in seen_doc_ids:
+            seen_doc_ids.add(logical_doc_id)
+            deduped_doc_ids.append(logical_doc_id)
+
+        delivered = _build_hit_delivered_context(raw_hit)
+        kept_delivered: str | None = None
+        if delivered:
+            if remaining_chars is None:
+                kept_delivered = delivered
+                delivered_contexts.append(delivered)
+            elif remaining_chars > 0:
+                clipped = delivered[:remaining_chars]
+                kept_delivered = clipped
+                delivered_contexts.append(clipped)
+                remaining_chars -= len(clipped)
+
+        raw_score = raw_hit.get("score")
+        parsed_hits.append(
+            RetrievalHit(
+                chunk_id=str(raw_hit["chunk_id"]) if raw_hit.get("chunk_id") else None,
+                document_id=server_doc_id,
+                doc_id=logical_doc_id,
+                relative_path=rel_path,
+                score=float(raw_score) if raw_score is not None else None,
+                text=str(raw_hit.get("text") or ""),
+                delivered_context=kept_delivered,
+                source_locator=dict(raw_hit["source_locator"])
+                if isinstance(raw_hit.get("source_locator"), Mapping)
+                else None,
+                metadata={
+                    "heading_path": raw_hit.get("heading_path"),
+                    "section_key": raw_hit.get("section_key"),
+                    "match_reasons": raw_hit.get("match_reasons"),
+                },
+            )
+        )
+
+    return parsed_hits, deduped_doc_ids, delivered_contexts
+
+
+def inspect_chunk_distribution(
+    client: KnowledgeBaseClient,
+    scope_id: str,
+    mappings: Sequence[IngestMappingEntry],
+    *,
+    sample_limit: int = 20,
+) -> dict[str, Any]:
+    """Inspect server-side chunk counts and lengths via read-only ``GET .../chunks`` API."""
+    completed = [
+        entry
+        for entry in mappings
+        if entry.status == "completed" and entry.document_id and entry.published_revision is not None
+    ]
+    selected = completed[: max(0, sample_limit)]
+    if not selected:
+        return {"docs_inspected": 0, "total_chunks": 0}
+
+    chunks_per_doc: list[int] = []
+    chunk_char_lengths: list[int] = []
+
+    for entry in selected:
+        assert entry.document_id is not None
+        assert entry.published_revision is not None
+        offset = 0
+        chunk_ids: list[str] = []
+        total_for_doc = 0
+        while True:
+            page = client.list_chunks(
+                scope_id,
+                entry.document_id,
+                entry.published_revision,
+                offset=offset,
+                limit=100,
+            )
+            items = page.get("items") or []
+            total_for_doc = int(page.get("total", len(items)))
+            for item in items:
+                if isinstance(item, Mapping) and item.get("chunk_id"):
+                    chunk_ids.append(str(item["chunk_id"]))
+            next_offset = page.get("next_offset")
+            if next_offset is None:
+                break
+            offset = int(next_offset)
+
+        chunks_per_doc.append(total_for_doc)
+        if chunk_ids:
+            detailed = client.batch_get_chunks(scope_id, entry.document_id, entry.published_revision, chunk_ids)
+            for chunk in detailed:
+                text = str(chunk.get("text") or "")
+                chunk_char_lengths.append(len(text))
+
+    return {
+        "docs_inspected": len(selected),
+        "total_ingested_docs": len(completed),
+        "total_chunks": sum(chunks_per_doc),
+        "chunks_per_doc": _distribution_stats(chunks_per_doc),
+        "chunk_char_length": _distribution_stats(chunk_char_lengths),
+    }
+
+
+def _extract_embedding_metadata(settings_payload: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    value = settings_payload.get("value")
+    if not isinstance(value, Mapping):
+        return None, None
+    profile = value.get("embedding_profile")
+    if isinstance(profile, Mapping):
+        model = profile.get("model") or profile.get("model_name") or profile.get("name")
+        revision = profile.get("revision") or profile.get("model_revision")
+        return (str(model) if model else None, str(revision) if revision else None)
+    if isinstance(profile, str) and profile:
+        return profile, None
+    return None, None
+
+
+def run_evaluation(
+    config: EvalConfig,
+    work_dir: Path,
+    *,
+    client: KnowledgeBaseClient | None = None,
+    scope_id: str | None = None,
+    kb_title: str | None = None,
+    inspect_chunks_sample: int = 20,
+    poll_interval_seconds: float = 0.5,
+    import_timeout_seconds: float = 180.0,
+) -> RunSummary:
+    """Ingest prepared corpus into Knowledge Base via HTTP and record ``retrieval_trace.jsonl``."""
+    corpus_index_path = work_dir / "corpus_index.jsonl"
+    questions_path = work_dir / "questions.jsonl"
+    manifest_path = work_dir / "manifest.json"
+    if not corpus_index_path.is_file() or not questions_path.is_file():
+        raise FileNotFoundError(f"Prepared corpus/questions not found in {work_dir}. Run `kb-rag-eval prepare` first.")
+
+    corpus_entries = _load_corpus_index_jsonl(corpus_index_path)
+    questions = load_questions_jsonl(questions_path)
+    manifest = (
+        load_manifest_json(manifest_path)
+        if manifest_path.is_file()
+        else RunManifest(
+            dataset_name=config.dataset.adapter,
+            total_documents=len(corpus_entries),
+        )
+    )
+
+    fingerprint = _dataset_fingerprint(manifest, config)
+    corpus_root = work_dir / "corpus"
+
+    owns_client = client is None
+    active_client = client if client is not None else KnowledgeBaseClient(config.server)
+    try:
+        space_scope_id: str | None = None
+        active_scope_id = scope_id
+        if active_scope_id is None:
+            default_space = active_client.get_default_space()
+            if default_space.get("available", True) and default_space.get("space_scope_id"):
+                space_scope_id = str(default_space["space_scope_id"])
+            else:
+                created_space = active_client.create_space(
+                    title="kb-rag-eval",
+                    idempotency_key=f"kb-rag-eval-space-{fingerprint[:24]}",
+                )
+                space_scope_id = str(created_space["space_scope_id"])
+            kb = active_client.create_knowledge_base(
+                title=kb_title or f"kb-rag-eval-{config.dataset.adapter}-{fingerprint[:8]}",
+                space_scope_id=space_scope_id,
+                idempotency_key=f"kb-rag-eval-{fingerprint[:32]}",
+            )
+            active_scope_id = str(kb["scope_id"])
+
+        chunking_override = config.knowledge_base.chunking
+        if chunking_override is not None and (
+            chunking_override.max_chars is not None or chunking_override.overlap is not None
+        ):
+            settings_row = active_client.update_chunking(
+                active_scope_id,
+                max_chars=chunking_override.max_chars,
+                overlap=chunking_override.overlap,
+            )
+        else:
+            settings_row = active_client.get_settings(active_scope_id)
+
+        if space_scope_id is None and settings_row.get("space_scope_id"):
+            space_scope_id = str(settings_row["space_scope_id"])
+
+        effective_chunking = dict(settings_row.get("value", {}).get("chunking", {}))
+        settings_version = settings_row.get("version")
+        if settings_version is not None:
+            effective_chunking["settings_version"] = int(settings_version)
+        emb_model, emb_rev = _extract_embedding_metadata(settings_row)
+
+        mappings: list[IngestMappingEntry] = []
+        ingest_failures: list[IngestFailure] = []
+        doc_id_map: dict[str, str] = {}
+        published_revisions: set[int] = set()
+
+        for entry in corpus_entries:
+            file_path = _safe_corpus_path(corpus_root, entry.relative_path)
+            content_bytes = file_path.read_bytes()
+            idem_key = hashlib.sha256(f"{fingerprint}:{entry.doc_id}".encode()).hexdigest()[:64]
+            request_id: str | None = None
+            try:
+                uploaded = active_client.upload_document(
+                    active_scope_id,
+                    relative_path=entry.relative_path,
+                    content_bytes=content_bytes,
+                    idempotency_key=idem_key,
+                )
+                request_id = str(uploaded["request_id"])
+                status = active_client.wait_for_import(
+                    active_scope_id,
+                    request_id,
+                    poll_interval_seconds=poll_interval_seconds,
+                    timeout_seconds=import_timeout_seconds,
+                )
+                state = str(status.get("state") or "")
+                document_id = str(status.get("document_id") or uploaded.get("document_id") or "")
+                published_rev = status.get("published_revision")
+                if state == "completed":
+                    rev_int = int(published_rev) if published_rev is not None else None
+                    if rev_int is not None:
+                        published_revisions.add(rev_int)
+                    mapping = IngestMappingEntry(
+                        doc_id=entry.doc_id,
+                        relative_path=entry.relative_path,
+                        document_id=document_id or None,
+                        request_id=request_id,
+                        published_revision=rev_int,
+                        status="completed",
+                    )
+                    mappings.append(mapping)
+                    if document_id:
+                        doc_id_map[document_id] = entry.doc_id
+                    doc_id_map[entry.relative_path] = entry.doc_id
+                else:
+                    error_msg = str(status.get("error") or f"import ended in state={state!r}")
+                    ingest_failures.append(
+                        IngestFailure(
+                            doc_id=entry.doc_id,
+                            relative_path=entry.relative_path,
+                            request_id=request_id,
+                            error=error_msg,
+                        )
+                    )
+            except (KnowledgeBaseAPIError, ImportTimeoutError, ValueError) as exc:
+                ingest_failures.append(
+                    IngestFailure(
+                        doc_id=entry.doc_id,
+                        relative_path=entry.relative_path,
+                        request_id=request_id,
+                        error=str(exc),
+                    )
+                )
+
+        # Persist mapping and ingest failures immediately after upload phase.
+        (work_dir / "doc_id_map.json").write_text(
+            json.dumps([m.model_dump(mode="json") for m in mappings], ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (work_dir / "ingest_failures.json").write_text(
+            json.dumps([f.model_dump(mode="json") for f in ingest_failures], ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        chunk_stats: dict[str, Any] = {}
+        if inspect_chunks_sample > 0 and mappings:
+            chunk_stats = inspect_chunk_distribution(
+                active_client,
+                active_scope_id,
+                mappings,
+                sample_limit=inspect_chunks_sample,
+            )
+            (work_dir / "chunk_stats.json").write_text(
+                json.dumps(chunk_stats, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+        failed_doc_ids = {f.doc_id for f in ingest_failures}
+        traces: list[RetrievalTrace] = []
+        retrieval_cfg = config.retrieval
+
+        for mode in retrieval_cfg.modes:
+            for top_k in retrieval_cfg.top_k:
+                for question in questions:
+                    t0 = time.perf_counter()
+                    response = active_client.retrieve(
+                        active_scope_id,
+                        query=question.question,
+                        mode=mode,
+                        limit=top_k,
+                        expand_document=retrieval_cfg.expand_document,
+                        expand_section=retrieval_cfg.expand_section,
+                        expand_links=retrieval_cfg.expand_links,
+                        include_outline=retrieval_cfg.include_outline,
+                    )
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    raw_hits = response.get("hits") or []
+                    parsed_hits, retrieved_ids, delivered_contexts = assemble_delivered_contexts(
+                        raw_hits,
+                        doc_id_map=doc_id_map,
+                        context_max_chars=retrieval_cfg.context_max_chars,
+                    )
+                    gold_ingested = not any(doc_id in failed_doc_ids for doc_id in question.reference_doc_ids)
+                    traces.append(
+                        RetrievalTrace(
+                            query_id=question.query_id,
+                            mode=mode,
+                            top_k=top_k,
+                            latency_ms=round(latency_ms, 3),
+                            hits=parsed_hits,
+                            retrieved_context_ids=retrieved_ids,
+                            retrieved_contexts=delivered_contexts,
+                            gold_docs_ingested=gold_ingested,
+                        )
+                    )
+
+        trace_path = work_dir / "retrieval_trace.jsonl"
+        write_traces_jsonl(traces, trace_path)
+
+        manifest.git_commit = manifest.git_commit or _detect_git_commit()
+        manifest.chunking = effective_chunking
+        manifest.retrieval = config.retrieval.model_dump(mode="json")
+        manifest.published_revisions = sorted(published_revisions)
+        manifest.total_documents = len(corpus_entries)
+        if emb_model:
+            manifest.embedding_model = emb_model
+        if emb_rev:
+            manifest.embedding_revision = emb_rev
+        manifest.extra["scope_id"] = active_scope_id
+        if space_scope_id:
+            manifest.extra["space_scope_id"] = space_scope_id
+        if chunk_stats:
+            manifest.extra["chunk_stats"] = chunk_stats
+        write_manifest_json(manifest, manifest_path)
+
+        return RunSummary(
+            scope_id=active_scope_id,
+            space_scope_id=space_scope_id,
+            total_documents=len(corpus_entries),
+            ingested_documents=len(mappings),
+            failed_documents=len(ingest_failures),
+            total_traces=len(traces),
+            chunk_stats=chunk_stats,
+            trace_path=str(trace_path),
+            manifest_path=str(manifest_path),
+        )
+    finally:
+        if owns_client:
+            active_client.close()

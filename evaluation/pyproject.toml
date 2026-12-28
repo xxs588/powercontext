@@ -33,9 +33,17 @@ longmemeval-v2 = "powercontext_eval_longmemeval_v2.cli:main"
 work-continuity = "powercontext_eval_work_continuity.cli:main"
 capture-ownership = "powercontext_eval_capture_ownership.cli:main"
 artifact-evolution = "powercontext_eval_artifact_evolution.cli:main"
+kb-rag-eval = "powercontext_eval_knowledge_base_rag.cli:main"
 
 [project.optional-dependencies]
 capture-ownership = ["powercontext[server]"]
+knowledge-base-rag = [
+  "httpx>=0.28,<1",
+  "ir-measures>=0.4,<0.5",
+  "pytrec-eval-terrier>=0.5.6",
+  "pyyaml>=6,<7",
+  "rapidfuzz>=3,<4",
+]
 
 [tool.uv.sources]
 powercontext = { path = "..", editable = true }
@@ -56,10 +64,11 @@ packages = [
   "memory/longmemeval_v2/src/powercontext_eval_longmemeval_v2",
   "memory/capture_ownership/src/powercontext_eval_capture_ownership",
   "artifact_evolution/src/powercontext_eval_artifact_evolution",
+  "knowledge_base_rag/src/powercontext_eval_knowledge_base_rag",
 ]
 
 [tool.hatch.build.targets.sdist]
-include = ["/artifact_evolution", "/coding/swebench_pro", "/coding/work_continuity", "/memory/longmemeval_v2", "/memory/capture_ownership", "/README.md", "/pyproject.toml", "/uv.lock"]
+include = ["/artifact_evolution", "/coding/swebench_pro", "/coding/work_continuity", "/knowledge_base_rag", "/memory/longmemeval_v2", "/memory/capture_ownership", "/README.md", "/pyproject.toml", "/uv.lock"]
 exclude = ["**/.venv", "**/node_modules", "**/dist", "**/__pycache__", "**/.ruff_cache", "**/.pytest_cache", "**/*.tsbuildinfo", "**/test-results", "**/playwright-report"]
 
 [tool.ty.environment]
@@ -67,10 +76,10 @@ python = "./.venv"
 python-version = "3.11"
 
 [tool.ty.src]
-include = ["artifact_evolution/src", "coding/swebench_pro/src", "coding/work_continuity/src", "memory/longmemeval_v2/src", "memory/capture_ownership/src"]
+include = ["artifact_evolution/src", "coding/swebench_pro/src", "coding/work_continuity/src", "knowledge_base_rag/src", "memory/longmemeval_v2/src", "memory/capture_ownership/src"]
 
 [tool.pytest.ini_options]
-testpaths = ["artifact_evolution/tests", "coding/swebench_pro/tests", "coding/work_continuity/tests", "memory/longmemeval_v2/tests", "memory/capture_ownership/tests"]
+testpaths = ["artifact_evolution/tests", "coding/swebench_pro/tests", "coding/work_continuity/tests", "knowledge_base_rag/tests", "memory/longmemeval_v2/tests", "memory/capture_ownership/tests"]
 addopts = ["--import-mode=importlib"]
 markers = [
   "live: tests that require external services",

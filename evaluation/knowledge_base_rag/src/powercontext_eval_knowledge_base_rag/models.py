@@ -1,0 +1,284 @@
+# Copyright (c) 2026 OceanBase.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Shared data contracts and JSON/JSONL IO helpers for Knowledge Base RAG evaluation."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+REPORT_SCHEMA = "powercontext.kb-rag-eval-report/v1"
+TRACE_SCHEMA = "powercontext.kb-rag-eval-trace/v1"
+
+RetrievalMode = Literal["fts", "vector", "hybrid"]
+
+_FORBIDDEN_SECRET_KEYS = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "authorization",
+        "bearer_token",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "secret_key",
+        "password",
+        "private_key",
+    }
+)
+
+
+def _assert_no_secret_keys(value: Any, *, path: str = "") -> None:
+    """Reject secret-bearing keys anywhere in manifest dictionaries."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key_str = str(key)
+            normalized = key_str.strip().lower().replace("-", "_")
+            current_path = f"{path}.{key_str}" if path else key_str
+            if normalized in _FORBIDDEN_SECRET_KEYS:
+                raise ValueError(f"Secret field {current_path!r} must never be persisted in evaluation artifacts.")
+            _assert_no_secret_keys(item, path=current_path)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _assert_no_secret_keys(item, path=f"{path}[{index}]")
+
+
+class CorpusDocument(BaseModel):
+    """Normalized corpus document produced by a DatasetAdapter."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(min_length=1)
+    relative_path: str = Field(min_length=1)
+    content_bytes: bytes
+    title: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvalQuestion(BaseModel):
+    """Normalized evaluation query with gold document and optional evidence annotations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query_id: str = Field(min_length=1)
+    question: str = Field(min_length=1)
+    reference_doc_ids: list[str] = Field(default_factory=list)
+    reference_contexts: list[str] = Field(default_factory=list)
+    reference_answer: str | None = None
+    has_answer: bool = True
+    question_type: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def relevance_grades(self) -> dict[str, int]:
+        """Return per-document integer relevance grades for this query.
+
+        Graded datasets may specify ``metadata["relevance_grades"]`` as a
+        ``{doc_id: int_grade}`` mapping; otherwise each ``reference_doc_ids`` entry
+        receives binary relevance ``1``.
+        """
+        raw_grades = self.metadata.get("relevance_grades")
+        grades: dict[str, int] = {}
+        if isinstance(raw_grades, dict):
+            for doc_id, raw_grade in raw_grades.items():
+                grade = int(raw_grade)
+                if grade > 0:
+                    grades[str(doc_id)] = grade
+        for doc_id in self.reference_doc_ids:
+            grades.setdefault(doc_id, 1)
+        return grades
+
+
+class RetrievalHit(BaseModel):
+    """Single hit returned by production ``POST /retrieve``."""
+
+    model_config = ConfigDict(extra="allow")
+
+    chunk_id: str | None = None
+    document_id: str | None = None
+    doc_id: str | None = None
+    relative_path: str | None = None
+    score: float | None = None
+    text: str = ""
+    delivered_context: str | None = None
+    source_locator: dict[str, Any] | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RetrievalTrace(BaseModel):
+    """One recorded ``(query_id, mode, top_k)`` retrieval trace line."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = Field(default=TRACE_SCHEMA)
+    query_id: str = Field(min_length=1)
+    mode: RetrievalMode
+    top_k: int = Field(ge=1)
+    latency_ms: float | None = Field(default=None, ge=0.0)
+    hits: list[RetrievalHit] = Field(default_factory=list)
+    retrieved_context_ids: list[str] = Field(default_factory=list)
+    retrieved_contexts: list[str] = Field(default_factory=list)
+    gold_docs_ingested: bool = True
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class IngestFailure(BaseModel):
+    """Record of one document that failed ingestion during ``run``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(min_length=1)
+    relative_path: str | None = None
+    request_id: str | None = None
+    error: str = Field(min_length=1)
+
+
+class IngestMappingEntry(BaseModel):
+    """Mapping between dataset logical ``doc_id`` and Knowledge Base server identifiers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(min_length=1)
+    relative_path: str = Field(min_length=1)
+    document_id: str | None = None
+    request_id: str | None = None
+    published_revision: int | None = None
+    status: str = "completed"
+
+
+class RunManifest(BaseModel):
+    """Reproducibility manifest recorded alongside retrieval traces and reports."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    git_commit: str | None = None
+    database_backend: str | None = None
+    plugin_version: str | None = None
+    embedding_model: str | None = None
+    embedding_revision: str | None = None
+    chunking: dict[str, Any] = Field(default_factory=dict)
+    retrieval: dict[str, Any] = Field(default_factory=dict)
+    published_revisions: list[int] = Field(default_factory=list)
+    dataset_name: str = "unknown"
+    dataset_version: str | None = None
+    dataset_sha256: dict[str, str] = Field(default_factory=dict)
+    dataset_license: str | None = None
+    sampling: dict[str, Any] = Field(default_factory=dict)
+    total_documents: int | None = Field(default=None, ge=0)
+    ir_measures_version: str | None = None
+    ir_provider: str | None = None
+    ir_metrics: list[str] = Field(default_factory=list)
+    evidence_diagnostics: dict[str, Any] = Field(default_factory=dict)
+    paper_protocol_source: str | None = None
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _reject_secrets(self) -> RunManifest:
+        for field_name in ("chunking", "retrieval", "sampling", "evidence_diagnostics", "extra"):
+            _assert_no_secret_keys(getattr(self, field_name), path=field_name)
+        return self
+
+
+def load_questions_jsonl(path: Path) -> list[EvalQuestion]:
+    """Read normalized evaluation questions from a UTF-8 JSONL file."""
+    questions: list[EvalQuestion] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                questions.append(EvalQuestion.model_validate_json(line))
+            except Exception as exc:
+                raise ValueError(f"Invalid question entry at {path}:{line_no}: {exc}") from exc
+    return questions
+
+
+def write_questions_jsonl(questions: Sequence[EvalQuestion], path: Path) -> None:
+    """Write normalized evaluation questions to a UTF-8 JSONL file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for question in questions:
+            handle.write(json.dumps(question.model_dump(mode="json"), ensure_ascii=False))
+            handle.write("\n")
+
+
+def load_traces_jsonl(path: Path) -> list[RetrievalTrace]:
+    """Read retrieval traces from a UTF-8 JSONL file."""
+    traces: list[RetrievalTrace] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                traces.append(RetrievalTrace.model_validate_json(line))
+            except Exception as exc:
+                raise ValueError(f"Invalid retrieval trace at {path}:{line_no}: {exc}") from exc
+    return traces
+
+
+def write_traces_jsonl(traces: Sequence[RetrievalTrace], path: Path) -> None:
+    """Write retrieval traces to a UTF-8 JSONL file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for trace in traces:
+            handle.write(json.dumps(trace.model_dump(mode="json"), ensure_ascii=False))
+            handle.write("\n")
+
+
+def load_manifest_json(path: Path) -> RunManifest:
+    """Read a run manifest JSON file."""
+    return RunManifest.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def write_manifest_json(manifest: RunManifest, path: Path) -> None:
+    """Write a run manifest JSON file with UTF-8 preservation."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    path.write_text(f"{payload}\n", encoding="utf-8")
+
+
+def load_ingest_failures_json(path: Path) -> list[IngestFailure]:
+    """Read ingest failures from a JSON list file."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise TypeError(f"Expected a JSON list of ingest failures in {path}")
+    return [IngestFailure.model_validate(item) for item in raw]
+
+
+def load_doc_id_map_json(path: Path) -> dict[str, str]:
+    """Load a server-ID/relative-path to logical ``doc_id`` lookup table.
+
+    Accepts either:
+    - a flat JSON object ``{"document_id_or_path": "doc_id"}``, or
+    - a JSON list of ``IngestMappingEntry`` records, mapping both ``document_id``
+      and ``relative_path`` to ``doc_id``.
+    """
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        return {str(key): str(value) for key, value in raw.items()}
+    if isinstance(raw, list):
+        mapping: dict[str, str] = {}
+        for item in raw:
+            entry = IngestMappingEntry.model_validate(item)
+            if entry.document_id:
+                mapping[entry.document_id] = entry.doc_id
+            mapping[entry.relative_path] = entry.doc_id
+        return mapping
+    raise ValueError(f"Unsupported doc_id map format in {path}; expected object or list")
