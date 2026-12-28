@@ -12,7 +12,7 @@ Offline-recomputable Phase 1 (non-LLM retrieval) evaluation suite for the PowerC
   - `dureader_retrieval` ([MTEB DuRetrieval](https://huggingface.co/datasets/mteb/DuRetrieval)): pins the `dev`
     revision, validates corpus/query/relevance IDs, maps binary `score == 1` qrels, and supports deterministic
     query sampling with a background negative pool. Empty titles are preserved as absent and passage text is written
-    verbatim as UTF-8 text.
+    verbatim as UTF-8 Markdown bytes (the current production parser does not accept standalone TXT).
 - **Production HTTP runner (`run`)**:
   - Drives the live Knowledge Base plugin strictly through `/v1/plugins/knowledge-base/api` (`GET /me/default-space` →
     `POST /knowledge-bases` → optional `PATCH /scopes/{scope_id}/settings` → `POST /scopes/{scope_id}/uploads` →
