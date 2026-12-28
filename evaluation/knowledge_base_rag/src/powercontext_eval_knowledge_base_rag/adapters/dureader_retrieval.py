@@ -135,7 +135,9 @@ class DuReaderRetrievalAdapter:
             documents.append(
                 CorpusDocument(
                     doc_id=doc_id,
-                    relative_path=f"documents/{doc_id}.txt",
+                    # The production parser currently accepts Markdown but not standalone TXT.
+                    # Keep the passage bytes verbatim; the extension only selects the parser.
+                    relative_path=f"documents/{doc_id}.md",
                     content_bytes=text.encode("utf-8"),
                     title=title or None,
                     metadata={"dataset": "DuRetrieval", "split": config.split or "dev"},

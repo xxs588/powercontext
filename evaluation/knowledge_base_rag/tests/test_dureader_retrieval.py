@@ -63,7 +63,7 @@ def test_prepare_maps_parquet_to_shared_contract(tmp_path: Path) -> None:
 
     assert prepared.dataset_name == "DuRetrieval"
     assert len(prepared.documents) == 5
-    assert prepared.documents[0].relative_path == "documents/d1.txt"
+    assert prepared.documents[0].relative_path == "documents/d1.md"
     assert prepared.documents[0].content_bytes == "一".encode()
     assert prepared.documents[0].title is None
     assert prepared.questions[0].reference_doc_ids == ["d1", "d2"]
