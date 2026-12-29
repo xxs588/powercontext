@@ -69,10 +69,10 @@ def test_minimal_yaml_config_applies_rfc_defaults(tmp_path: Path) -> None:
     assert cfg.evidence_diagnostics.threshold == 0.85
 
 
-def test_dureader_configs_disable_evidence_diagnostics() -> None:
+def test_dureader_configs_enable_evidence_coverage_reporting() -> None:
     for name in ("dureader_retrieval.yaml", "dureader_retrieval_smoke.yaml"):
         cfg = load_config(Path(__file__).parents[1] / "configs" / name)
-        assert cfg.evidence_diagnostics.enabled is False
+        assert cfg.evidence_diagnostics.enabled is True
 
 
 def test_config_rejects_plaintext_api_key_and_phase2_llm_fields() -> None:
