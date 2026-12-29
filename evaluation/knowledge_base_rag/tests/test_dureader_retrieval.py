@@ -21,6 +21,7 @@ import pyarrow.parquet as pq
 
 from powercontext_eval_knowledge_base_rag.adapters.dureader_retrieval import DuReaderRetrievalAdapter
 from powercontext_eval_knowledge_base_rag.config import DatasetConfig
+from powercontext_eval_knowledge_base_rag.models import CorpusDocument, EvalQuestion
 
 
 def _write_fixture(root: Path) -> Path:
@@ -84,3 +85,51 @@ def test_query_sampling_keeps_all_positives_and_is_reproducible(tmp_path: Path) 
     for question in first.questions:
         assert set(question.reference_doc_ids) <= selected_doc_ids
     assert first.sampling["background_pool_size"] == 1
+
+
+def test_prepare_renders_non_empty_title_without_rewriting_passage(tmp_path: Path) -> None:
+    raw = _write_fixture(tmp_path / "raw")
+    pq.write_table(
+        pa.table(
+            {
+                "_id": ["d1", "d2", "d3", "d4", "d5"],
+                "text": ["正文", "二", "三", "四", "五"],
+                "title": ["标题", "", "", "", ""],
+            }
+        ),
+        raw / "corpus/dev-00000-of-00001.parquet",
+    )
+
+    prepared = DuReaderRetrievalAdapter().prepare(
+        DatasetConfig(adapter="dureader_retrieval"),
+        work_dir=tmp_path / "work",
+        source_dir=raw,
+    )
+
+    assert prepared.documents[0].content_bytes == "# 标题\n\n正文".encode()
+    assert prepared.documents[1].content_bytes == "二".encode()
+
+
+def test_sampling_defaults_avoid_full_duretrieval_corpus() -> None:
+    documents = [
+        CorpusDocument(doc_id=f"d{index}", relative_path=f"{index}.md", content_bytes=b"x") for index in range(1201)
+    ]
+    questions = [
+        EvalQuestion(
+            query_id=f"q{index}",
+            question=f"question {index}",
+            reference_doc_ids=[f"d{index}"],
+            has_answer=True,
+        )
+        for index in range(201)
+    ]
+
+    selected_documents, selected_questions, sampling = DuReaderRetrievalAdapter._sample(
+        documents, questions, sample_queries=None, background_pool_size=None, seed=42
+    )
+
+    assert len(selected_questions) == 200
+    assert len(selected_documents) == 1200
+    assert sampling["mode"] == "query_sample"
+    assert sampling["requested_sample_queries"] == 200
+    assert sampling["background_pool_size"] == 1000

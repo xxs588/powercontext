@@ -28,6 +28,7 @@
 /tests/ @hidb4ai @PsiACE
 /e2e/ @PsiACE @AlexStocks
 /evaluation/ @PsiACE @frf12
+/evaluation/knowledge_base_rag/ @PsiACE @frf12
 /evaluation/memory/ @hidb4ai @Alanxtl
 /evaluation/memory/longmemeval_v2/ @PsiACE @frf12
 /evaluation/performance/ @hidb4ai @Alanxtl
