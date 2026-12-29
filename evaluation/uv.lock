@@ -3296,6 +3296,7 @@ requires-dist = [
     { name = "ir-measures", marker = "extra == 'knowledge-base-rag-llm'", specifier = ">=0.4,<0.5" },
     { name = "openai", marker = "extra == 'knowledge-base-rag-llm'", specifier = ">=1.50" },
     { name = "powercontext", extras = ["server"], marker = "extra == 'capture-ownership'", editable = "../" },
+    { name = "pyarrow", marker = "extra == 'knowledge-base-rag'", specifier = ">=18,<23" },
     { name = "pydantic", specifier = ">=2.10,<3" },
     { name = "pytrec-eval-terrier", marker = "extra == 'knowledge-base-rag'", specifier = ">=0.5.6" },
     { name = "pytrec-eval-terrier", marker = "extra == 'knowledge-base-rag-llm'", specifier = ">=0.5.6" },

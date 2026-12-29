@@ -12,7 +12,7 @@ Offline-recomputable Phase 1 (non-LLM retrieval) evaluation suite for the PowerC
   - `dureader_retrieval` ([MTEB DuRetrieval](https://huggingface.co/datasets/mteb/DuRetrieval)): pins the `dev`
     revision, validates corpus/query/relevance IDs, maps binary `score == 1` qrels, and supports deterministic
     query sampling with a background negative pool. With no sampling values in the dataset config, the adapter uses
-    the RFC 3449 defaults of 200 queries and 1,000 background negatives; the seed is recorded in the manifest.
+    defaults of 200 queries and 1,000 background negatives; the seed is recorded in the manifest.
     Non-empty titles become a Markdown level-one heading, while empty titles add no heading and passage text remains
     verbatim in the UTF-8 Markdown bytes (the current production parser does not accept standalone TXT).
 - **Production HTTP runner (`run`)**:
