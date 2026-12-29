@@ -28,6 +28,10 @@ from powercontext_eval_knowledge_base_rag.models import CorpusDocument, EvalQues
 DUREADER_RETRIEVAL_REPO = "mteb/DuRetrieval"
 DUREADER_RETRIEVAL_REVISION = "8d9b3d6a6a62b7fd2d4df0821d612366dc52d14e"
 DUREADER_RETRIEVAL_LICENSE = "pending-upstream-verification"
+# RFC 3449 pins a small query sample and background pool for routine DuRetrieval
+# runs so the 100k-passage corpus is not ingested by an otherwise minimal config.
+DEFAULT_SAMPLE_QUERIES = 200
+DEFAULT_BACKGROUND_POOL_SIZE = 1000
 
 _FILES = {
     "corpus": "corpus/{split}-00000-of-00001.parquet",
@@ -71,6 +75,13 @@ class DuReaderRetrievalAdapter:
     """Adapter for the pinned MTEB DuRetrieval ``dev`` split."""
 
     name: AdapterName = "dureader_retrieval"
+
+    @staticmethod
+    def _render_markdown(text: str, title: str | None) -> bytes:
+        """Render a parser-compatible document while preserving the passage bytes."""
+        if not title:
+            return text.encode("utf-8")
+        return f"# {title}\n\n{text}".encode()
 
     def _resolve_files(
         self, config: DatasetConfig, *, work_dir: Path, source_dir: Path | None
@@ -136,9 +147,9 @@ class DuReaderRetrievalAdapter:
                 CorpusDocument(
                     doc_id=doc_id,
                     # The production parser currently accepts Markdown but not standalone TXT.
-                    # Keep the passage bytes verbatim; the extension only selects the parser.
+                    # Render non-empty upstream titles, while keeping the passage body verbatim.
                     relative_path=f"documents/{doc_id}.md",
-                    content_bytes=text.encode("utf-8"),
+                    content_bytes=self._render_markdown(text, title or None),
                     title=title or None,
                     metadata={"dataset": "DuRetrieval", "split": config.split or "dev"},
                 )
@@ -240,11 +251,21 @@ class DuReaderRetrievalAdapter:
     ) -> tuple[list[CorpusDocument], list[EvalQuestion], dict[str, object]]:
         if sample_queries is None and background_pool_size is not None:
             raise ValueError("background_pool_size requires sample_queries")
-        if sample_queries is None or sample_queries >= len(questions):
+        if sample_queries is None:
+            sample_queries = DEFAULT_SAMPLE_QUERIES
+        if background_pool_size is None:
+            background_pool_size = DEFAULT_BACKGROUND_POOL_SIZE
+        if sample_queries >= len(questions):
             return (
                 documents,
                 questions,
-                {"mode": "full", "seed": seed, "sample_queries": len(questions), "background_pool_size": 0},
+                {
+                    "mode": "full",
+                    "seed": seed,
+                    "sample_queries": len(questions),
+                    "requested_sample_queries": sample_queries,
+                    "background_pool_size": 0,
+                },
             )
 
         rng = random.Random(seed)
@@ -253,7 +274,7 @@ class DuReaderRetrievalAdapter:
         positive_ids = {doc_id for q in selected_questions for doc_id in q.reference_doc_ids}
         background_candidates = [doc for doc in documents if doc.doc_id not in positive_ids]
         rng.shuffle(background_candidates)
-        requested_background = background_pool_size or 0
+        requested_background = background_pool_size
         if requested_background > len(background_candidates):
             raise ValueError("background_pool_size exceeds the available non-relevant corpus documents")
         background_ids = {doc.doc_id for doc in background_candidates[:requested_background]}

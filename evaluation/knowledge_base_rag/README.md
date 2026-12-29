@@ -11,8 +11,10 @@ Offline-recomputable Phase 1 (non-LLM retrieval) evaluation suite for the PowerC
     `Published`, and verbatim `body`; supports deterministic `sample_docs` + `seed` sampling.
   - `dureader_retrieval` ([MTEB DuRetrieval](https://huggingface.co/datasets/mteb/DuRetrieval)): pins the `dev`
     revision, validates corpus/query/relevance IDs, maps binary `score == 1` qrels, and supports deterministic
-    query sampling with a background negative pool. Empty titles are preserved as absent and passage text is written
-    verbatim as UTF-8 Markdown bytes (the current production parser does not accept standalone TXT).
+    query sampling with a background negative pool. With no sampling values in the dataset config, the adapter uses
+    the RFC 3449 defaults of 200 queries and 1,000 background negatives; the seed is recorded in the manifest.
+    Non-empty titles become a Markdown level-one heading, while empty titles add no heading and passage text remains
+    verbatim in the UTF-8 Markdown bytes (the current production parser does not accept standalone TXT).
 - **Production HTTP runner (`run`)**:
   - Drives the live Knowledge Base plugin strictly through `/v1/plugins/knowledge-base/api` (`GET /me/default-space` →
     `POST /knowledge-bases` → optional `PATCH /scopes/{scope_id}/settings` → `POST /scopes/{scope_id}/uploads` →
