@@ -174,4 +174,10 @@ def get_adapter(name: AdapterName) -> DatasetAdapter:
         from powercontext_eval_knowledge_base_rag.adapters.multihop_rag import MultiHopRAGAdapter
 
         return MultiHopRAGAdapter()
-    raise ValueError(f"Dataset adapter {name!r} is not yet implemented. Supported adapters: 'multihop_rag'.")
+    if name == "dureader_retrieval":
+        from powercontext_eval_knowledge_base_rag.adapters.dureader_retrieval import DuReaderRetrievalAdapter
+
+        return DuReaderRetrievalAdapter()
+    raise ValueError(
+        f"Dataset adapter {name!r} is not yet implemented. Supported adapters: 'multihop_rag', 'dureader_retrieval'."
+    )
