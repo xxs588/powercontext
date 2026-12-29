@@ -249,8 +249,6 @@ class DuReaderRetrievalAdapter:
         background_pool_size: int | None,
         seed: int,
     ) -> tuple[list[CorpusDocument], list[EvalQuestion], dict[str, object]]:
-        if sample_queries is None and background_pool_size is not None:
-            raise ValueError("background_pool_size requires sample_queries")
         if sample_queries is None:
             sample_queries = DEFAULT_SAMPLE_QUERIES
         if background_pool_size is None:
