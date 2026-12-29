@@ -16,12 +16,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.parquet as pq
+import pytest
 
 from powercontext_eval_knowledge_base_rag.adapters.dureader_retrieval import DuReaderRetrievalAdapter
 from powercontext_eval_knowledge_base_rag.config import DatasetConfig
 from powercontext_eval_knowledge_base_rag.models import CorpusDocument, EvalQuestion
+
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
 
 
 def _write_fixture(root: Path) -> Path:
@@ -63,13 +65,59 @@ def test_prepare_maps_parquet_to_shared_contract(tmp_path: Path) -> None:
     )
 
     assert prepared.dataset_name == "DuRetrieval"
+    assert prepared.dataset_version == "local"
+    assert set(prepared.dataset_sha256) == {"corpus", "queries", "relevance"}
     assert len(prepared.documents) == 5
+    assert prepared.sampling["background_pool_size"] == 1
     assert prepared.documents[0].relative_path == "documents/d1.md"
     assert prepared.documents[0].content_bytes == "一".encode()
     assert prepared.documents[0].title is None
     assert prepared.questions[0].reference_doc_ids == ["d1", "d2"]
     assert prepared.questions[0].metadata["relevance_grades"] == {"d1": 1, "d2": 1}
     assert prepared.sampling["relevance_score_rule"] == "score == 1"
+
+
+@pytest.mark.parametrize("sample_queries", [3, 4])
+def test_all_queries_still_honor_the_background_pool(tmp_path: Path, sample_queries: int) -> None:
+    prepared = DuReaderRetrievalAdapter().prepare(
+        DatasetConfig(adapter="dureader_retrieval", sample_queries=sample_queries, background_pool_size=0),
+        work_dir=tmp_path / "work",
+        source_dir=_write_fixture(tmp_path / "raw"),
+    )
+
+    assert len(prepared.questions) == 3
+    assert {d.doc_id for d in prepared.documents} == {"d1", "d2", "d3", "d4"}
+    assert prepared.sampling["background_pool_size"] == 0
+    assert prepared.sampling["positive_docs"] == 4
+
+
+def test_explicit_pool_must_fit_even_when_all_queries_are_selected(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="background_pool_size"):
+        DuReaderRetrievalAdapter().prepare(
+            DatasetConfig(adapter="dureader_retrieval", background_pool_size=2),
+            work_dir=tmp_path / "work",
+            source_dir=_write_fixture(tmp_path / "raw"),
+        )
+
+
+def test_cached_files_must_match_the_pinned_revision(tmp_path: Path) -> None:
+    cache_dir = _write_fixture(tmp_path / "cache")
+    with pytest.raises(ValueError, match="SHA-256"):
+        DuReaderRetrievalAdapter().prepare(
+            DatasetConfig(adapter="dureader_retrieval", cache_dir=str(cache_dir)), work_dir=tmp_path / "work"
+        )
+
+
+def test_local_queries_without_a_positive_are_rejected_before_sampling(tmp_path: Path) -> None:
+    raw = _write_fixture(tmp_path / "raw")
+    path = raw / "data/dev-00000-of-00001.parquet"
+    pq.write_table(pq.read_table(path).slice(0, 3), path)
+    with pytest.raises(ValueError, match="q3"):
+        DuReaderRetrievalAdapter().prepare(
+            DatasetConfig(adapter="dureader_retrieval", sample_queries=1, background_pool_size=0),
+            work_dir=tmp_path / "work",
+            source_dir=raw,
+        )
 
 
 def test_query_sampling_keeps_all_positives_and_is_reproducible(tmp_path: Path) -> None:

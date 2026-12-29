@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import random
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -28,8 +29,6 @@ from powercontext_eval_knowledge_base_rag.models import CorpusDocument, EvalQues
 DUREADER_RETRIEVAL_REPO = "mteb/DuRetrieval"
 DUREADER_RETRIEVAL_REVISION = "8d9b3d6a6a62b7fd2d4df0821d612366dc52d14e"
 DUREADER_RETRIEVAL_LICENSE = "pending-upstream-verification"
-# RFC 3449 pins a small query sample and background pool for routine DuRetrieval
-# runs so the 100k-passage corpus is not ingested by an otherwise minimal config.
 DEFAULT_SAMPLE_QUERIES = 200
 DEFAULT_BACKGROUND_POOL_SIZE = 1000
 
@@ -38,17 +37,22 @@ _FILES = {
     "queries": "queries/{split}-00000-of-00001.parquet",
     "relevance": "data/{split}-00000-of-00001.parquet",
 }
+# Git LFS object IDs for the three dev files at DUREADER_RETRIEVAL_REVISION.
+_PINNED_SHA256 = {
+    "corpus": "dc60d5f9b5a642371c19602c94e79b4a6df2e1a667b0642d0980f4e47f072df2",
+    "queries": "bfb7b9433ab3ccbb1f18d1ded6f6ce8f3988f2bf65f374735714a26ba09089ea",
+    "relevance": "e310a25c8cfe7164fc4bed6e115dc9b43b02a8399c44e61ca28cadda93ae2ad4",
+}
 _HF_RESOLVE_URL = "https://huggingface.co/datasets/{repo}/resolve/{revision}/{path}"
 
 
-def _download_file(url: str, target_path: Path, *, timeout_seconds: float = 120.0) -> None:
+def _download_file(url: str, target_path: Path, expected_sha256: str, *, timeout_seconds: float = 120.0) -> None:
     try:
         import httpx
     except ImportError as exc:  # pragma: no cover - exercised by dependency installation
         raise RuntimeError("httpx is required to download DuRetrieval. Install the knowledge-base-rag extra.") from exc
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_suffix(target_path.suffix + ".part")
     for attempt in range(3):
         try:
             with (
@@ -59,13 +63,16 @@ def _download_file(url: str, target_path: Path, *, timeout_seconds: float = 120.
                     time.sleep(0.5 * (2**attempt))
                     continue
                 response.raise_for_status()
-                with tmp_path.open("wb") as handle:
-                    for chunk in response.iter_bytes():
-                        handle.write(chunk)
-            tmp_path.replace(target_path)
+                with tempfile.TemporaryDirectory(dir=target_path.parent) as staging:
+                    tmp_path = Path(staging) / target_path.name
+                    with tmp_path.open("wb") as handle:
+                        for chunk in response.iter_bytes():
+                            handle.write(chunk)
+                    if sha256_file(tmp_path) != expected_sha256:
+                        raise ValueError(f"DuRetrieval SHA-256 mismatch for {url}")
+                    tmp_path.replace(target_path)
             return
         except httpx.HTTPError as exc:
-            tmp_path.unlink(missing_ok=True)
             if attempt == 2:
                 raise RuntimeError(f"Failed to download {url}: {exc}") from exc
             time.sleep(0.5 * (2**attempt))
@@ -85,27 +92,29 @@ class DuReaderRetrievalAdapter:
 
     def _resolve_files(
         self, config: DatasetConfig, *, work_dir: Path, source_dir: Path | None
-    ) -> tuple[dict[str, Path], str]:
+    ) -> tuple[dict[str, Path], dict[str, str]]:
         split = config.split or "dev"
         if split != "dev":
             raise ValueError(f"DuRetrieval only supports split='dev', got {split!r}")
-        if source_dir is not None:
-            files = {key: source_dir / pattern.format(split=split) for key, pattern in _FILES.items()}
-            missing = [str(path) for path in files.values() if not path.is_file()]
-            if missing:
-                raise FileNotFoundError("Missing DuRetrieval files: " + ", ".join(missing))
-            return files, f"{DUREADER_RETRIEVAL_REPO}@{DUREADER_RETRIEVAL_REVISION}"
-
-        cache_root = Path(config.cache_dir) if config.cache_dir else work_dir / "raw" / "dureader_retrieval"
-        files = {key: cache_root / pattern.format(split=split) for key, pattern in _FILES.items()}
-        for path in files.values():
-            if not path.is_file():
-                relative = path.relative_to(cache_root).as_posix()
+        root = source_dir or (Path(config.cache_dir) if config.cache_dir else work_dir / "raw" / self.name)
+        files = {key: root / pattern.format(split=split) for key, pattern in _FILES.items()}
+        digests: dict[str, str] = {}
+        for key, path in files.items():
+            if path.is_file():
+                digests[key] = sha256_file(path)
+                if source_dir is None and digests[key] != _PINNED_SHA256[key]:
+                    raise ValueError(f"DuRetrieval SHA-256 mismatch in cache: {path}. Remove it to download again.")
+            elif source_dir is not None:
+                raise FileNotFoundError(f"Missing DuRetrieval file: {path}")
+            else:
                 url = _HF_RESOLVE_URL.format(
-                    repo=DUREADER_RETRIEVAL_REPO, revision=DUREADER_RETRIEVAL_REVISION, path=relative
+                    repo=DUREADER_RETRIEVAL_REPO,
+                    revision=DUREADER_RETRIEVAL_REVISION,
+                    path=path.relative_to(root).as_posix(),
                 )
-                _download_file(url, path)
-        return files, f"{DUREADER_RETRIEVAL_REPO}@{DUREADER_RETRIEVAL_REVISION}"
+                _download_file(url, path, _PINNED_SHA256[key])
+                digests[key] = _PINNED_SHA256[key]
+        return files, digests
 
     def prepare(
         self,
@@ -122,7 +131,8 @@ class DuReaderRetrievalAdapter:
                 "pyarrow is required to read DuRetrieval Parquet files. Install the knowledge-base-rag extra."
             ) from exc
 
-        files, version = self._resolve_files(config, work_dir=work_dir, source_dir=source_dir)
+        files, digests = self._resolve_files(config, work_dir=work_dir, source_dir=source_dir)
+        version = f"{DUREADER_RETRIEVAL_REPO}@{DUREADER_RETRIEVAL_REVISION}" if digests == _PINNED_SHA256 else "local"
         tables = {key: parquet.read_table(path) for key, path in files.items()}
         corpus_rows = tables["corpus"].to_pylist()
         query_rows = tables["queries"].to_pylist()
@@ -189,6 +199,10 @@ class DuReaderRetrievalAdapter:
                 raise ValueError(f"DuRetrieval expects binary score=1, got {score!r} at row {index}")
             qrels[query_id][doc_id] = 1
 
+        for query_id, grades in qrels.items():
+            if not grades:
+                raise ValueError(f"DuRetrieval query {query_id!r} has no positive relevance annotation")
+
         questions = [
             EvalQuestion(
                 query_id=query_id,
@@ -221,7 +235,7 @@ class DuReaderRetrievalAdapter:
             dataset_name="DuRetrieval",
             dataset_version=version,
             dataset_license=DUREADER_RETRIEVAL_LICENSE,
-            dataset_sha256={key: sha256_file(path) for key, path in files.items()},
+            dataset_sha256=digests,
             sampling=sampling,
             documents=documents,
             questions=questions,
@@ -251,38 +265,27 @@ class DuReaderRetrievalAdapter:
     ) -> tuple[list[CorpusDocument], list[EvalQuestion], dict[str, object]]:
         if sample_queries is None:
             sample_queries = DEFAULT_SAMPLE_QUERIES
-        if background_pool_size is None:
-            background_pool_size = DEFAULT_BACKGROUND_POOL_SIZE
-        if sample_queries >= len(questions):
-            return (
-                documents,
-                questions,
-                {
-                    "mode": "full",
-                    "seed": seed,
-                    "sample_queries": len(questions),
-                    "requested_sample_queries": sample_queries,
-                    "background_pool_size": 0,
-                },
-            )
-
         rng = random.Random(seed)
-        selected_query_ids = {q.query_id for q in rng.sample(questions, sample_queries)}
-        selected_questions = [q for q in questions if q.query_id in selected_query_ids]
+        selected_questions = questions
+        if sample_queries < len(questions):
+            selected_query_ids = {q.query_id for q in rng.sample(questions, sample_queries)}
+            selected_questions = [q for q in questions if q.query_id in selected_query_ids]
         positive_ids = {doc_id for q in selected_questions for doc_id in q.reference_doc_ids}
         background_candidates = [doc for doc in documents if doc.doc_id not in positive_ids]
-        rng.shuffle(background_candidates)
-        requested_background = background_pool_size
-        if requested_background > len(background_candidates):
+        if background_pool_size is None:
+            background_pool_size = min(DEFAULT_BACKGROUND_POOL_SIZE, len(background_candidates))
+        if background_pool_size > len(background_candidates):
             raise ValueError("background_pool_size exceeds the available non-relevant corpus documents")
-        background_ids = {doc.doc_id for doc in background_candidates[:requested_background]}
+        rng.shuffle(background_candidates)
+        background_ids = {doc.doc_id for doc in background_candidates[:background_pool_size]}
         selected_ids = positive_ids | background_ids
         selected_documents = [doc for doc in documents if doc.doc_id in selected_ids]
+        full = len(selected_questions) == len(questions) and len(selected_documents) == len(documents)
         return (
             selected_documents,
             selected_questions,
             {
-                "mode": "query_sample",
+                "mode": "full" if full else "query_sample",
                 "seed": seed,
                 "sample_queries": len(selected_questions),
                 "requested_sample_queries": sample_queries,
