@@ -133,3 +133,26 @@ def test_sampling_defaults_avoid_full_duretrieval_corpus() -> None:
     assert sampling["mode"] == "query_sample"
     assert sampling["requested_sample_queries"] == 200
     assert sampling["background_pool_size"] == 1000
+
+
+def test_sampling_allows_background_pool_override_with_default_query_sample() -> None:
+    documents = [
+        CorpusDocument(doc_id=f"d{index}", relative_path=f"{index}.md", content_bytes=b"x") for index in range(301)
+    ]
+    questions = [
+        EvalQuestion(
+            query_id=f"q{index}",
+            question=f"question {index}",
+            reference_doc_ids=[f"d{index}"],
+            has_answer=True,
+        )
+        for index in range(201)
+    ]
+
+    _, selected_questions, sampling = DuReaderRetrievalAdapter._sample(
+        documents, questions, sample_queries=None, background_pool_size=10, seed=42
+    )
+
+    assert len(selected_questions) == 200
+    assert sampling["requested_sample_queries"] == 200
+    assert sampling["background_pool_size"] == 10
