@@ -22,10 +22,6 @@ from typing import Any
 
 import pytest
 
-httpx = pytest.importorskip("httpx")
-pytest.importorskip("ir_measures")
-pytest.importorskip("rapidfuzz")
-
 from powercontext_eval_knowledge_base_rag.client import KnowledgeBaseAPIError, KnowledgeBaseClient
 from powercontext_eval_knowledge_base_rag.config import (
     ChunkingConfig,
@@ -49,6 +45,10 @@ from powercontext_eval_knowledge_base_rag.pipeline import (
     run_evaluation,
 )
 from powercontext_eval_knowledge_base_rag.reporting import build_report, write_report_artifacts
+
+httpx = pytest.importorskip("httpx")
+pytest.importorskip("ir_measures")
+pytest.importorskip("rapidfuzz")
 
 
 class _FakeKBServer:
@@ -447,3 +447,195 @@ def test_client_raises_on_422_without_retrying() -> None:
         client.get_default_space()
     assert exc_info.value.status_code == 422
     assert calls == 1
+
+
+def test_concurrent_retrieval_batched_upload_multi_cutoff_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from powercontext_eval_knowledge_base_rag.adapters import PreparedDataset
+    from powercontext_eval_knowledge_base_rag.adapters import base as adapter_base
+    from powercontext_eval_knowledge_base_rag.config import IRConfig
+    from powercontext_eval_knowledge_base_rag.models import CorpusDocument, EvalQuestion
+
+    class _PassageFixtureAdapter:
+        name = "passage_fixture"
+
+        def prepare(
+            self,
+            config: DatasetConfig,
+            *,
+            work_dir: Path,
+            source_dir: Path | None = None,
+        ) -> PreparedDataset:
+            return PreparedDataset(
+                dataset_name="PassageFixture",
+                dataset_license="Apache-2.0",
+                documents=[
+                    CorpusDocument(
+                        doc_id="p1",
+                        relative_path="passages/p1.md",
+                        content_bytes="# 向量检索\n\n向量检索通过余弦相似度匹配中文语义。\n".encode(),
+                        title="向量检索",
+                    ),
+                    CorpusDocument(
+                        doc_id="p2",
+                        relative_path="passages/p2.md",
+                        content_bytes="# 全文检索\n\n全文检索通过 BM25 匹配中文关键词。\n".encode(),
+                        title="全文检索",
+                    ),
+                    CorpusDocument(
+                        doc_id="p3",
+                        relative_path="passages/p3.md",
+                        content_bytes="# 无关噪音\n\n今天天气晴朗适合郊游。\n".encode(),
+                        title="无关噪音",
+                    ),
+                ],
+                questions=[
+                    EvalQuestion(
+                        query_id="q1",
+                        question="向量检索 余弦相似度",
+                        reference_doc_ids=["p1"],
+                        reference_contexts=[],
+                        metadata={"relevance_grades": {"p1": 2}},
+                    ),
+                    EvalQuestion(
+                        query_id="q2",
+                        question="全文检索 BM25",
+                        reference_doc_ids=["p2"],
+                        reference_contexts=[],
+                    ),
+                ],
+            )
+
+    monkeypatch.setitem(adapter_base._ADAPTER_REGISTRY, "passage_fixture", _PassageFixtureAdapter)
+
+    work_dir = tmp_path / "concurrent_work"
+    cfg = EvalConfig(
+        dataset=DatasetConfig(adapter="passage_fixture", seed=42),
+        server=ServerConfig(base_url="http://mock.local:8123"),
+        retrieval=RetrievalConfig(modes=["fts", "hybrid"], top_k=[3], expand_document=True),
+        ir=IRConfig(metrics=["recall", "mrr", "hit", "ndcg"], cutoffs=[1, 3], paper_protocol=True),
+    )
+
+    prepare_dataset(cfg, work_dir)
+    fake_server = _FakeKBServer()
+    transport = httpx.MockTransport(fake_server.handler)
+
+    with KnowledgeBaseClient(cfg.server, transport=transport, max_retries=1, retry_backoff_seconds=0.0) as client:
+        summary = run_evaluation(
+            cfg,
+            work_dir,
+            client=client,
+            upload_batch_size=2,
+            retrieve_workers=4,
+            poll_interval_seconds=0.01,
+        )
+        assert summary.ingested_documents == 3
+        assert summary.total_traces == 4
+
+        # Simulate interrupted trace by keeping only first 2 lines, then resume concurrently.
+        trace_path = work_dir / "retrieval_trace.jsonl"
+        lines = trace_path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 4
+        trace_path.write_text("\n".join(lines[:2]) + "\n", encoding="utf-8")
+
+        resumed = run_evaluation(
+            cfg,
+            work_dir,
+            client=client,
+            scope_id=summary.scope_id,
+            upload_batch_size=2,
+            retrieve_workers=4,
+            poll_interval_seconds=0.01,
+            resume=True,
+        )
+        assert resumed.total_traces == 4
+
+    questions = load_questions_jsonl(work_dir / "questions.jsonl")
+    traces = load_traces_jsonl(work_dir / "retrieval_trace.jsonl")
+    manifest = load_manifest_json(work_dir / "manifest.json")
+    doc_map = load_doc_id_map_json(work_dir / "doc_id_map.json")
+    assert len(traces) == 4
+    assert len({(t.query_id, t.mode, t.top_k) for t in traces}) == 4
+    assert manifest.extra["upload_batch_size"] == 2
+    assert manifest.extra["retrieve_workers"] == 4
+    assert manifest.extra["retrieve_endpoints"] == 1
+
+    report = build_report(
+        questions,
+        traces,
+        manifest=manifest,
+        metric_names=cfg.ir.metrics,
+        cutoffs=cfg.ir.cutoffs,
+        doc_id_map=doc_map,
+        paper_protocol_enabled=True,
+    )
+    json_path, md_path = write_report_artifacts(report, work_dir)
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    # 2 modes x 2 cutoffs (1, 3) = 4 scored entries from a single top_k=3 trace!
+    assert [entry["config_key"] for entry in payload["metrics_by_config"]] == [
+        "fts@k=1",
+        "fts@k=3",
+        "hybrid@k=1",
+        "hybrid@k=3",
+    ]
+    # Paper protocol skips cleanly when dataset has no sentence-level reference_contexts.
+    assert payload["paper_protocol"] == {}
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "PassageFixture" in md_text
+    assert "Skipped: this dataset provides no `reference_contexts`" in md_text
+
+
+def test_multi_endpoint_retrieval_distributes_across_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from powercontext_eval_knowledge_base_rag import pipeline as pipeline_mod
+    from powercontext_eval_knowledge_base_rag.models import EvalQuestion
+
+    seen_urls: list[str] = []
+    fake_server = _FakeKBServer()
+    fake_server.docs_by_id["srv_1"] = {
+        "document_id": "srv_1",
+        "relative_path": "news/a.md",
+        "text": "alpha beta",
+        "chunks": [{"chunk_id": "c1", "text": "alpha beta"}],
+        "failed": False,
+    }
+
+    orig_client_cls = pipeline_mod.KnowledgeBaseClient
+
+    def _mock_client_factory(server_cfg: ServerConfig, **kwargs: Any) -> KnowledgeBaseClient:
+        seen_urls.append(server_cfg.base_url)
+        return orig_client_cls(server_cfg, transport=httpx.MockTransport(fake_server.handler), **kwargs)
+
+    monkeypatch.setattr(pipeline_mod, "KnowledgeBaseClient", _mock_client_factory)
+
+    cfg = EvalConfig(
+        dataset=DatasetConfig(adapter="multihop_rag"),
+        server=ServerConfig(base_url="http://shard0.local:8123"),
+        retrieval=RetrievalConfig(modes=["fts"], top_k=[3]),
+    )
+    questions = [EvalQuestion(query_id=f"q{i}", question="alpha beta", reference_doc_ids=["d1"]) for i in range(4)]
+    pending = [("fts", 3, q) for q in questions]
+    trace_path = tmp_path / "sharded_trace.jsonl"
+
+    with orig_client_cls(cfg.server, transport=httpx.MockTransport(fake_server.handler)) as primary:
+        written, workers, endpoints = pipeline_mod._run_retrieval_tasks(
+            cfg,
+            "kb_scope_1",
+            pending,
+            trace_path=trace_path,
+            append_mode=False,
+            doc_id_map={"srv_1": "d1"},
+            failed_doc_ids=set(),
+            primary_client=primary,
+            owns_primary_client=True,
+            retrieve_workers=1,
+            retrieve_base_urls=["http://shard1.local:8123/", "http://shard2.local:8123/"],
+        )
+
+    assert written == 4
+    assert workers == 2
+    assert endpoints == 2
+    assert set(seen_urls) == {"http://shard1.local:8123", "http://shard2.local:8123"}
+    loaded = load_traces_jsonl(trace_path)
+    assert len(loaded) == 4
+    assert {t.query_id for t in loaded} == {"q0", "q1", "q2", "q3"}

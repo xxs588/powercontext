@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DatasetAdapter protocol, deterministic sampling, and digest utilities."""
+"""DatasetAdapter protocol, adapter registry, download helper, and deterministic sampling."""
 
 from __future__ import annotations
 
 import hashlib
+import importlib
+import importlib.util
 import random
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -26,6 +29,18 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from powercontext_eval_knowledge_base_rag.config import AdapterName, DatasetConfig
 from powercontext_eval_knowledge_base_rag.models import CorpusDocument, EvalQuestion
+
+
+class AdapterCapabilities(BaseModel):
+    """Declarative capability metadata describing what a dataset adapter provides."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    has_doc_qrels: bool = True
+    has_graded_relevance: bool = False
+    has_evidence_sentences: bool = False
+    has_unanswerable_queries: bool = False
+    supported_paper_protocols: tuple[str, ...] = ()
 
 
 class PreparedDataset(BaseModel):
@@ -58,6 +73,14 @@ class DatasetAdapter(Protocol):
         ...
 
 
+def get_adapter_capabilities(adapter: DatasetAdapter) -> AdapterCapabilities:
+    """Return declared ``AdapterCapabilities`` for an adapter, or conservative defaults."""
+    declared = getattr(adapter, "capabilities", None)
+    if isinstance(declared, AdapterCapabilities):
+        return declared
+    return AdapterCapabilities()
+
+
 def sha256_bytes(data: bytes) -> str:
     """Return lowercase hexadecimal SHA-256 digest of bytes."""
     return hashlib.sha256(data).hexdigest()
@@ -70,6 +93,51 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def download_file(
+    url: str,
+    target_path: Path,
+    *,
+    timeout_seconds: float = 120.0,
+    max_retries: int = 3,
+) -> Path:
+    """Download a remote dataset artifact atomically with bounded exponential retries."""
+    try:
+        import httpx
+    except ImportError as exc:
+        raise RuntimeError(
+            "httpx is required to download datasets. Install the extra with: "
+            "uv sync --project evaluation --extra knowledge-base-rag"
+        ) from exc
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_suffix(target_path.suffix + ".part")
+    last_error: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            with (
+                httpx.Client(follow_redirects=True, timeout=timeout_seconds) as client,
+                client.stream("GET", url) as response,
+            ):
+                if response.status_code in {429, 502, 503, 504} and attempt + 1 < max_retries:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                response.raise_for_status()
+                with tmp_path.open("wb") as handle:
+                    for chunk in response.iter_bytes():
+                        handle.write(chunk)
+            tmp_path.replace(target_path)
+            return target_path
+        except httpx.HTTPError as exc:
+            last_error = exc
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            if attempt + 1 < max_retries:
+                time.sleep(0.5 * (2**attempt))
+                continue
+            raise RuntimeError(f"Failed to download {url}: {exc}") from exc
+    raise RuntimeError(f"Failed to download {url}: {last_error}")
 
 
 def sample_documents_with_questions(
@@ -168,10 +236,126 @@ def sample_documents_with_questions(
     return sampled_docs, sampled_questions, sampling_meta
 
 
-def get_adapter(name: AdapterName) -> DatasetAdapter:
-    """Instantiate a registered Phase 1 dataset adapter by name."""
-    if name == "multihop_rag":
-        from powercontext_eval_knowledge_base_rag.adapters.multihop_rag import MultiHopRAGAdapter
+def sample_queries_with_background_pool(
+    documents: Sequence[CorpusDocument],
+    questions: Sequence[EvalQuestion],
+    *,
+    sample_queries: int | None = None,
+    background_pool_size: int | None = None,
+    seed: int = 42,
+) -> tuple[list[CorpusDocument], list[EvalQuestion], dict[str, Any]]:
+    """Deterministically sample queries plus a disjoint background distractor pool.
 
-        return MultiHopRAGAdapter()
-    raise ValueError(f"Dataset adapter {name!r} is not yet implemented. Supported adapters: 'multihop_rag'.")
+    Designed for large retrieval corpora (e.g., DuReader-Retrieval with 100k+ passages)
+    where full-corpus HTTP ingestion is impractical. Every selected answerable question
+    retains 100% of its gold documents, supplemented by an explicit ``background_pool_size``
+    of randomly sampled non-gold documents so pool difficulty is controlled and reproducible.
+    """
+    if sample_queries is not None and sample_queries < 1:
+        raise ValueError("sample_queries must be >= 1")
+    if background_pool_size is not None and background_pool_size < 0:
+        raise ValueError("background_pool_size must be >= 0")
+
+    rng = random.Random(seed)
+    doc_by_id = {doc.doc_id: doc for doc in documents}
+    answerable = [q for q in questions if q.has_answer and any(d in doc_by_id for d in q.reference_doc_ids)]
+    unanswerable = [q for q in questions if not q.has_answer]
+
+    if sample_queries is None or sample_queries >= len(answerable):
+        sampled_answerable = list(answerable)
+    else:
+        shuffled = list(answerable)
+        rng.shuffle(shuffled)
+        chosen_ids = {q.query_id for q in shuffled[:sample_queries]}
+        sampled_answerable = [q for q in answerable if q.query_id in chosen_ids]
+
+    sampled_unanswerable: list[EvalQuestion] = []
+    if unanswerable and answerable:
+        if sample_queries is None or sample_queries >= len(answerable):
+            sampled_unanswerable = list(unanswerable)
+        else:
+            proportion = len(sampled_answerable) / len(answerable)
+            target_unans = max(1, round(len(unanswerable) * proportion)) if sampled_answerable else 0
+            shuffled_unans = list(unanswerable)
+            rng.shuffle(shuffled_unans)
+            chosen_unans = {q.query_id for q in shuffled_unans[:target_unans]}
+            sampled_unanswerable = [q for q in unanswerable if q.query_id in chosen_unans]
+
+    selected_q_ids = {q.query_id for q in sampled_answerable} | {q.query_id for q in sampled_unanswerable}
+    sampled_questions = [q for q in questions if q.query_id in selected_q_ids]
+
+    gold_doc_ids: set[str] = set()
+    for question in sampled_answerable:
+        for doc_id in question.reference_doc_ids:
+            if doc_id in doc_by_id:
+                gold_doc_ids.add(doc_id)
+
+    non_gold_ids = [doc.doc_id for doc in documents if doc.doc_id not in gold_doc_ids]
+    if background_pool_size is None:
+        # Keep the entire corpus when no background cap is requested.
+        background_ids = non_gold_ids
+    else:
+        shuffled_bg = list(non_gold_ids)
+        rng.shuffle(shuffled_bg)
+        background_ids = shuffled_bg[: min(background_pool_size, len(shuffled_bg))]
+
+    selected_doc_ids = gold_doc_ids | set(background_ids)
+    sampled_docs = [doc for doc in documents if doc.doc_id in selected_doc_ids]
+
+    sampling_meta: dict[str, Any] = {
+        "mode": "query_background_pool",
+        "seed": seed,
+        "requested_sample_queries": sample_queries,
+        "requested_background_pool_size": background_pool_size,
+        "gold_docs": len(gold_doc_ids),
+        "background_docs": len(background_ids),
+        "sample_docs": len(sampled_docs),
+        "total_corpus_docs": len(documents),
+        "total_corpus_queries": len(questions),
+        "selected_questions": len(sampled_questions),
+        "selected_answerable_questions": len(sampled_answerable),
+        "selected_unanswerable_questions": len(sampled_unanswerable),
+    }
+    return sampled_docs, sampled_questions, sampling_meta
+
+
+_AdapterFactory = Callable[[], DatasetAdapter]
+_ADAPTER_REGISTRY: dict[str, _AdapterFactory] = {}
+_BUILTINS_REGISTERED = False
+
+
+def register_adapter(name: str, factory: _AdapterFactory) -> None:
+    """Register a dataset adapter factory by canonical name."""
+    _ADAPTER_REGISTRY[name] = factory
+
+
+def _ensure_builtin_adapters() -> None:
+    global _BUILTINS_REGISTERED
+    if _BUILTINS_REGISTERED:
+        return
+    from powercontext_eval_knowledge_base_rag.adapters.multihop_rag import MultiHopRAGAdapter
+
+    _ADAPTER_REGISTRY.setdefault("multihop_rag", MultiHopRAGAdapter)
+    dr_module_name = "powercontext_eval_knowledge_base_rag.adapters.dureader_retrieval"
+    if importlib.util.find_spec(dr_module_name) is not None:
+        dr_module = importlib.import_module(dr_module_name)
+        dr_cls = getattr(dr_module, "DuReaderRetrievalAdapter", None)
+        if dr_cls is not None:
+            _ADAPTER_REGISTRY.setdefault("dureader_retrieval", dr_cls)
+    _BUILTINS_REGISTERED = True
+
+
+def list_adapters() -> list[str]:
+    """Return sorted names of all registered dataset adapters."""
+    _ensure_builtin_adapters()
+    return sorted(_ADAPTER_REGISTRY.keys())
+
+
+def get_adapter(name: AdapterName | str) -> DatasetAdapter:
+    """Instantiate a registered dataset adapter by name."""
+    _ensure_builtin_adapters()
+    factory = _ADAPTER_REGISTRY.get(name)
+    if factory is None:
+        supported = ", ".join(repr(item) for item in sorted(_ADAPTER_REGISTRY))
+        raise ValueError(f"Dataset adapter {name!r} is not registered. Supported adapters: {supported}.")
+    return factory()

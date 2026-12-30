@@ -22,14 +22,28 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from powercontext_eval_knowledge_base_rag.adapters.multihop_rag import (
+from powercontext_eval_knowledge_base_rag.adapters import (
+    AdapterCapabilities,
     MultiHopRAGAdapter,
+    PreparedDataset,
+    get_adapter,
+    get_adapter_capabilities,
+    list_adapters,
+    register_adapter,
+    sample_queries_with_background_pool,
+)
+from powercontext_eval_knowledge_base_rag.adapters.multihop_rag import (
     doc_id_from_url,
     render_multihop_markdown,
 )
 from powercontext_eval_knowledge_base_rag.cli import app
 from powercontext_eval_knowledge_base_rag.config import DatasetConfig, EvalConfig, ServerConfig, load_config
-from powercontext_eval_knowledge_base_rag.models import load_manifest_json, load_questions_jsonl
+from powercontext_eval_knowledge_base_rag.models import (
+    CorpusDocument,
+    EvalQuestion,
+    load_manifest_json,
+    load_questions_jsonl,
+)
 from powercontext_eval_knowledge_base_rag.pipeline import prepare_dataset
 
 runner = CliRunner()
@@ -279,3 +293,88 @@ def test_bundled_multihop_yaml_configs_are_valid() -> None:
     assert full.dataset.adapter == "multihop_rag"
     assert full.dataset.sample_docs is None
     assert "ndcg" in full.ir.metrics
+
+
+def test_adapter_registry_custom_registration_and_cli_list_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
+    from powercontext_eval_knowledge_base_rag.adapters import base as adapter_base
+
+    names = list_adapters()
+    assert "multihop_rag" in names
+    assert isinstance(get_adapter("multihop_rag"), MultiHopRAGAdapter)
+    assert get_adapter_capabilities(get_adapter("multihop_rag")).has_evidence_sentences is True
+
+    # Unknown adapter names must still fail fast at config validation.
+    with pytest.raises(ValueError, match="Unknown dataset adapter"):
+        DatasetConfig(adapter="nonexistent_dataset")
+
+    # Dynamically registered adapters (even without explicit .capabilities) work seamlessly.
+    class _CustomMiniAdapter:
+        name = "custom_mini"
+
+        def prepare(
+            self,
+            config: DatasetConfig,
+            *,
+            work_dir: Path,
+            source_dir: Path | None = None,
+        ) -> PreparedDataset:
+            return PreparedDataset(
+                dataset_name="CustomMini",
+                documents=[
+                    CorpusDocument(doc_id="c_1", relative_path="docs/c_1.md", content_bytes=b"hello"),
+                ],
+                questions=[
+                    EvalQuestion(query_id="q_1", question="hello?", reference_doc_ids=["c_1"]),
+                ],
+            )
+
+    monkeypatch.setitem(adapter_base._ADAPTER_REGISTRY, "custom_mini", _CustomMiniAdapter)
+    register_adapter("custom_mini", _CustomMiniAdapter)
+    cfg = DatasetConfig(adapter="custom_mini")
+    assert cfg.adapter == "custom_mini"
+    adapter = get_adapter("custom_mini")
+    assert get_adapter_capabilities(adapter) == AdapterCapabilities()
+
+    res = runner.invoke(app, ["list-adapters"])
+    assert res.exit_code == 0, res.output
+    listed = json.loads(res.stdout)
+    listed_names = {item["name"] for item in listed}
+    assert {"multihop_rag", "custom_mini"}.issubset(listed_names)
+
+
+def test_sample_queries_with_background_pool_is_deterministic_and_preserves_gold_docs() -> None:
+    docs = [
+        CorpusDocument(
+            doc_id=f"d_{idx}",
+            relative_path=f"passages/d_{idx}.md",
+            content_bytes=f"Passage {idx}".encode(),
+        )
+        for idx in range(20)
+    ]
+    questions = [
+        EvalQuestion(query_id="q0", question="Q0", reference_doc_ids=["d_0", "d_1"]),
+        EvalQuestion(query_id="q1", question="Q1", reference_doc_ids=["d_2"]),
+        EvalQuestion(query_id="q2", question="Q2", reference_doc_ids=["d_3", "d_4"]),
+        EvalQuestion(query_id="q3", question="Q3", reference_doc_ids=["d_5"]),
+        EvalQuestion(query_id="q_null", question="Unanswerable", reference_doc_ids=[], has_answer=False),
+    ]
+
+    s1_docs, s1_qs, meta1 = sample_queries_with_background_pool(
+        docs, questions, sample_queries=2, background_pool_size=5, seed=42
+    )
+    s2_docs, s2_qs, meta2 = sample_queries_with_background_pool(
+        docs, questions, sample_queries=2, background_pool_size=5, seed=42
+    )
+
+    assert [d.doc_id for d in s1_docs] == [d.doc_id for d in s2_docs]
+    assert [q.query_id for q in s1_qs] == [q.query_id for q in s2_qs]
+    assert meta1 == meta2
+    assert meta1["mode"] == "query_background_pool"
+    assert meta1["background_docs"] == 5
+
+    answerable = [q for q in s1_qs if q.has_answer]
+    assert len(answerable) == 2
+    sampled_doc_ids = {d.doc_id for d in s1_docs}
+    gold_doc_ids = {doc_id for q in answerable for doc_id in q.reference_doc_ids}
+    assert gold_doc_ids.issubset(sampled_doc_ids)
+    assert len(sampled_doc_ids) == len(gold_doc_ids) + 5

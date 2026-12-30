@@ -17,11 +17,16 @@
 from __future__ import annotations
 
 from powercontext_eval_knowledge_base_rag.adapters import (
+    AdapterCapabilities,
     DatasetAdapter,
     MultiHopRAGAdapter,
     PreparedDataset,
     get_adapter,
+    get_adapter_capabilities,
+    list_adapters,
+    register_adapter,
     sample_documents_with_questions,
+    sample_queries_with_background_pool,
 )
 from powercontext_eval_knowledge_base_rag.client import (
     ImportTimeoutError,
@@ -71,6 +76,7 @@ from powercontext_eval_knowledge_base_rag.reporting import (
 __all__ = [
     "REPORT_SCHEMA",
     "TRACE_SCHEMA",
+    "AdapterCapabilities",
     "CorpusDocument",
     "CorpusIndexEntry",
     "DatasetAdapter",
@@ -98,13 +104,17 @@ __all__ = [
     "evaluate_evidence_diagnostics",
     "evaluate_paper_protocol",
     "get_adapter",
+    "get_adapter_capabilities",
     "inspect_chunk_distribution",
+    "list_adapters",
     "load_config",
     "prepare_dataset",
+    "register_adapter",
     "render_markdown_report",
     "resolve_retrieved_doc_ids",
     "run_evaluation",
     "sample_documents_with_questions",
+    "sample_queries_with_background_pool",
     "score_retrieval_traces",
     "write_report_artifacts",
 ]

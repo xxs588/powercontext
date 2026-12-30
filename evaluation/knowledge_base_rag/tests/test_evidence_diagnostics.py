@@ -18,13 +18,13 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("rapidfuzz")
-
 from powercontext_eval_knowledge_base_rag.evidence_diagnostics import (
     evaluate_evidence_diagnostics,
     evaluate_paper_protocol,
 )
 from powercontext_eval_knowledge_base_rag.models import EvalQuestion, RetrievalHit, RetrievalTrace
+
+pytest.importorskip("rapidfuzz")
 
 
 def test_three_class_evidence_counting_on_delivered_contexts() -> None:

@@ -24,8 +24,11 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from powercontext_eval_knowledge_base_rag.adapters.base import (
+    AdapterCapabilities,
     PreparedDataset,
+    download_file,
     sample_documents_with_questions,
+    sample_queries_with_background_pool,
     sha256_file,
 )
 from powercontext_eval_knowledge_base_rag.config import AdapterName, DatasetConfig
@@ -85,50 +88,17 @@ def render_multihop_markdown(article: Mapping[Any, Any]) -> str:
     return body
 
 
-def _download_file(url: str, target_path: Path, *, timeout_seconds: float = 120.0, max_retries: int = 3) -> Path:
-    try:
-        import httpx
-    except ImportError as exc:
-        raise RuntimeError(
-            "httpx is required to download datasets. Install the extra with: "
-            "uv sync --project evaluation --extra knowledge-base-rag"
-        ) from exc
-
-    import time
-
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_suffix(target_path.suffix + ".part")
-    last_error: Exception | None = None
-    for attempt in range(max_retries):
-        try:
-            with (
-                httpx.Client(follow_redirects=True, timeout=timeout_seconds) as client,
-                client.stream("GET", url) as response,
-            ):
-                if response.status_code in {429, 502, 503, 504} and attempt + 1 < max_retries:
-                    time.sleep(0.5 * (2**attempt))
-                    continue
-                response.raise_for_status()
-                with tmp_path.open("wb") as handle:
-                    for chunk in response.iter_bytes():
-                        handle.write(chunk)
-            tmp_path.replace(target_path)
-            return target_path
-        except httpx.HTTPError as exc:
-            last_error = exc
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            if attempt + 1 < max_retries:
-                time.sleep(0.5 * (2**attempt))
-                continue
-            raise RuntimeError(f"Failed to download {url}: {exc}") from exc
-    raise RuntimeError(f"Failed to download {url}: {last_error}")
-
-
 class MultiHopRAGAdapter:
     """Adapter for ``yixuantt/MultiHop-RAG`` (609 news articles / 2,556 queries, ODC-BY)."""
 
     name: AdapterName = "multihop_rag"
+    capabilities = AdapterCapabilities(
+        has_doc_qrels=True,
+        has_graded_relevance=False,
+        has_evidence_sentences=True,
+        has_unanswerable_queries=True,
+        supported_paper_protocols=("multihop_rag",),
+    )
 
     def __init__(self, *, strict_fact_check: bool = True) -> None:
         self.strict_fact_check = strict_fact_check
@@ -156,10 +126,10 @@ class MultiHopRAGAdapter:
 
         if not corpus_path.is_file():
             url = _HF_RESOLVE_URL.format(repo=MULTIHOP_RAG_REPO, ref=ref, filename=_CORPUS_FILENAME)
-            _download_file(url, corpus_path)
+            download_file(url, corpus_path)
         if not queries_path.is_file():
             url = _HF_RESOLVE_URL.format(repo=MULTIHOP_RAG_REPO, ref=ref, filename=_QUERIES_FILENAME)
-            _download_file(url, queries_path)
+            download_file(url, queries_path)
         return corpus_path, queries_path, f"{MULTIHOP_RAG_REPO}@{ref}"
 
     def prepare(
@@ -283,7 +253,15 @@ class MultiHopRAGAdapter:
             "total_corpus_docs": len(documents),
             "selected_questions": len(questions),
         }
-        if config.sample_docs is not None:
+        if config.sample_queries is not None or config.background_pool_size is not None:
+            documents, questions, sampling_meta = sample_queries_with_background_pool(
+                documents,
+                questions,
+                sample_queries=config.sample_queries,
+                background_pool_size=config.background_pool_size,
+                seed=config.seed,
+            )
+        elif config.sample_docs is not None:
             documents, questions, sampling_meta = sample_documents_with_questions(
                 documents,
                 questions,

@@ -22,10 +22,6 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-pytest.importorskip("ir_measures")
-pytest.importorskip("rapidfuzz")
-pytest.importorskip("yaml")
-
 from powercontext_eval_knowledge_base_rag.cli import app
 from powercontext_eval_knowledge_base_rag.models import (
     REPORT_SCHEMA,
@@ -38,6 +34,10 @@ from powercontext_eval_knowledge_base_rag.models import (
     write_questions_jsonl,
     write_traces_jsonl,
 )
+
+pytest.importorskip("ir_measures")
+pytest.importorskip("rapidfuzz")
+pytest.importorskip("yaml")
 
 runner = CliRunner()
 

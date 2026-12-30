@@ -19,9 +19,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import queue
 import subprocess
+import threading
 import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -29,18 +32,20 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from powercontext_eval_knowledge_base_rag.adapters.base import PreparedDataset, get_adapter, sha256_bytes
 from powercontext_eval_knowledge_base_rag.client import ImportTimeoutError, KnowledgeBaseAPIError, KnowledgeBaseClient
-from powercontext_eval_knowledge_base_rag.config import EvalConfig
+from powercontext_eval_knowledge_base_rag.config import EvalConfig, ServerConfig
 from powercontext_eval_knowledge_base_rag.models import (
+    EvalQuestion,
     IngestFailure,
     IngestMappingEntry,
     RetrievalHit,
+    RetrievalMode,
     RetrievalTrace,
     RunManifest,
     load_manifest_json,
     load_questions_jsonl,
+    load_traces_jsonl,
     write_manifest_json,
     write_questions_jsonl,
-    write_traces_jsonl,
 )
 
 
@@ -410,6 +415,278 @@ def _extract_embedding_metadata(settings_payload: Mapping[str, Any]) -> tuple[st
     return None, None
 
 
+def _ingest_corpus_batched(
+    client: KnowledgeBaseClient,
+    scope_id: str,
+    corpus_entries: Sequence[CorpusIndexEntry],
+    *,
+    corpus_root: Path,
+    fingerprint: str,
+    upload_batch_size: int,
+    poll_interval_seconds: float,
+    import_timeout_seconds: float,
+) -> tuple[list[IngestMappingEntry], list[IngestFailure], dict[str, str], set[int]]:
+    """Upload documents in batches and poll in-flight imports so KB workers process batches efficiently."""
+    batch_size = max(1, upload_batch_size)
+    outcomes: dict[str, IngestMappingEntry | IngestFailure] = {}
+
+    for start in range(0, len(corpus_entries), batch_size):
+        batch = corpus_entries[start : start + batch_size]
+        pending: list[tuple[CorpusIndexEntry, str, str, float]] = []
+
+        for entry in batch:
+            file_path = _safe_corpus_path(corpus_root, entry.relative_path)
+            content_bytes = file_path.read_bytes()
+            idem_key = hashlib.sha256(f"{fingerprint}:{entry.doc_id}".encode()).hexdigest()[:64]
+            try:
+                uploaded = client.upload_document(
+                    scope_id,
+                    relative_path=entry.relative_path,
+                    content_bytes=content_bytes,
+                    idempotency_key=idem_key,
+                )
+                request_id = str(uploaded["request_id"])
+                uploaded_doc_id = str(uploaded.get("document_id") or "")
+                deadline = time.monotonic() + import_timeout_seconds
+                pending.append((entry, request_id, uploaded_doc_id, deadline))
+            except (KnowledgeBaseAPIError, ValueError) as exc:
+                outcomes[entry.doc_id] = IngestFailure(
+                    doc_id=entry.doc_id,
+                    relative_path=entry.relative_path,
+                    request_id=None,
+                    error=str(exc),
+                )
+
+        while pending:
+            next_pending: list[tuple[CorpusIndexEntry, str, str, float]] = []
+            for entry, request_id, uploaded_doc_id, deadline in pending:
+                try:
+                    status = client.get_import_status(scope_id, request_id)
+                except (KnowledgeBaseAPIError, ValueError) as exc:
+                    outcomes[entry.doc_id] = IngestFailure(
+                        doc_id=entry.doc_id,
+                        relative_path=entry.relative_path,
+                        request_id=request_id,
+                        error=str(exc),
+                    )
+                    continue
+
+                state = str(status.get("state") or "")
+                document_id = str(status.get("document_id") or uploaded_doc_id)
+                if state == "completed":
+                    published_rev = status.get("published_revision")
+                    rev_int = int(published_rev) if published_rev is not None else None
+                    outcomes[entry.doc_id] = IngestMappingEntry(
+                        doc_id=entry.doc_id,
+                        relative_path=entry.relative_path,
+                        document_id=document_id or None,
+                        request_id=request_id,
+                        published_revision=rev_int,
+                        status="completed",
+                    )
+                elif state == "failed":
+                    error_msg = str(status.get("error") or f"import ended in state={state!r}")
+                    outcomes[entry.doc_id] = IngestFailure(
+                        doc_id=entry.doc_id,
+                        relative_path=entry.relative_path,
+                        request_id=request_id,
+                        error=error_msg,
+                    )
+                elif time.monotonic() >= deadline:
+                    timeout_err = ImportTimeoutError(
+                        f"Import request {request_id!r} in scope {scope_id!r} timed out after "
+                        f"{import_timeout_seconds:.1f}s (last state={state!r})."
+                    )
+                    outcomes[entry.doc_id] = IngestFailure(
+                        doc_id=entry.doc_id,
+                        relative_path=entry.relative_path,
+                        request_id=request_id,
+                        error=str(timeout_err),
+                    )
+                else:
+                    next_pending.append((entry, request_id, uploaded_doc_id, deadline))
+            pending = next_pending
+            if pending:
+                time.sleep(max(0.01, poll_interval_seconds))
+
+    mappings: list[IngestMappingEntry] = []
+    ingest_failures: list[IngestFailure] = []
+    doc_id_map: dict[str, str] = {}
+    published_revisions: set[int] = set()
+
+    for entry in corpus_entries:
+        outcome = outcomes[entry.doc_id]
+        if isinstance(outcome, IngestMappingEntry):
+            mappings.append(outcome)
+            if outcome.published_revision is not None:
+                published_revisions.add(outcome.published_revision)
+            if outcome.document_id:
+                doc_id_map[outcome.document_id] = entry.doc_id
+            doc_id_map[entry.relative_path] = entry.doc_id
+        else:
+            ingest_failures.append(outcome)
+
+    return mappings, ingest_failures, doc_id_map, published_revisions
+
+
+def _execute_single_retrieve(
+    client: KnowledgeBaseClient,
+    scope_id: str,
+    *,
+    question: EvalQuestion,
+    mode: RetrievalMode,
+    top_k: int,
+    config: EvalConfig,
+    doc_id_map: Mapping[str, str],
+    failed_doc_ids: set[str],
+) -> RetrievalTrace:
+    retrieval_cfg = config.retrieval
+    t0 = time.perf_counter()
+    response = client.retrieve(
+        scope_id,
+        query=question.question,
+        mode=mode,
+        limit=top_k,
+        expand_document=retrieval_cfg.expand_document,
+        expand_section=retrieval_cfg.expand_section,
+        expand_links=retrieval_cfg.expand_links,
+        include_outline=retrieval_cfg.include_outline,
+    )
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    raw_hits = response.get("hits") or []
+    parsed_hits, retrieved_ids, delivered_contexts = assemble_delivered_contexts(
+        raw_hits,
+        doc_id_map=doc_id_map,
+        context_max_chars=retrieval_cfg.context_max_chars,
+    )
+    gold_ingested = not any(doc_id in failed_doc_ids for doc_id in question.reference_doc_ids)
+    return RetrievalTrace(
+        query_id=question.query_id,
+        mode=mode,
+        top_k=top_k,
+        latency_ms=round(latency_ms, 3),
+        hits=parsed_hits,
+        retrieved_context_ids=retrieved_ids,
+        retrieved_contexts=delivered_contexts,
+        gold_docs_ingested=gold_ingested,
+    )
+
+
+def _run_retrieval_tasks(
+    config: EvalConfig,
+    scope_id: str,
+    pending_tasks: Sequence[tuple[RetrievalMode, int, EvalQuestion]],
+    *,
+    trace_path: Path,
+    append_mode: bool,
+    doc_id_map: Mapping[str, str],
+    failed_doc_ids: set[str],
+    primary_client: KnowledgeBaseClient,
+    owns_primary_client: bool,
+    retrieve_workers: int,
+    retrieve_base_urls: Sequence[str] | None,
+) -> tuple[int, int, int]:
+    """Execute pending retrieval tasks sequentially or across concurrent worker clients."""
+    endpoint_urls = (
+        [
+            ServerConfig(
+                base_url=url,
+                api_prefix=config.server.api_prefix,
+                api_key_env=config.server.api_key_env,
+                timeout_seconds=config.server.timeout_seconds,
+            ).base_url
+            for url in retrieve_base_urls
+        ]
+        if retrieve_base_urls
+        else [config.server.base_url]
+    )
+    effective_workers = max(1, retrieve_workers)
+    if len(endpoint_urls) > 1 and retrieve_workers == 1:
+        effective_workers = len(endpoint_urls)
+
+    file_mode = "a" if append_mode else "w"
+    if not pending_tasks:
+        if not append_mode:
+            trace_path.write_text("", encoding="utf-8")
+        return 0, effective_workers, len(endpoint_urls)
+
+    written_count = 0
+    if effective_workers == 1 and len(endpoint_urls) == 1 and endpoint_urls[0] == config.server.base_url:
+        with trace_path.open(file_mode, encoding="utf-8") as trace_handle:
+            for mode, top_k, question in pending_tasks:
+                trace = _execute_single_retrieve(
+                    primary_client,
+                    scope_id,
+                    question=question,
+                    mode=mode,
+                    top_k=top_k,
+                    config=config,
+                    doc_id_map=doc_id_map,
+                    failed_doc_ids=failed_doc_ids,
+                )
+                trace_handle.write(json.dumps(trace.model_dump(mode="json"), ensure_ascii=False))
+                trace_handle.write("\n")
+                trace_handle.flush()
+                written_count += 1
+        return written_count, effective_workers, len(endpoint_urls)
+
+    worker_clients: list[KnowledgeBaseClient] = []
+    client_pool: queue.Queue[KnowledgeBaseClient] = queue.Queue()
+    try:
+        if owns_primary_client:
+            for idx in range(effective_workers):
+                url = endpoint_urls[idx % len(endpoint_urls)]
+                shard_cfg = ServerConfig(
+                    base_url=url,
+                    api_prefix=config.server.api_prefix,
+                    api_key_env=config.server.api_key_env,
+                    timeout_seconds=config.server.timeout_seconds,
+                )
+                worker_client = KnowledgeBaseClient(shard_cfg)
+                worker_clients.append(worker_client)
+                client_pool.put(worker_client)
+        else:
+            for _ in range(effective_workers):
+                client_pool.put(primary_client)
+
+        write_lock = threading.Lock()
+
+        def _worker(task: tuple[RetrievalMode, int, EvalQuestion]) -> RetrievalTrace:
+            mode, top_k, question = task
+            worker_client = client_pool.get()
+            try:
+                return _execute_single_retrieve(
+                    worker_client,
+                    scope_id,
+                    question=question,
+                    mode=mode,
+                    top_k=top_k,
+                    config=config,
+                    doc_id_map=doc_id_map,
+                    failed_doc_ids=failed_doc_ids,
+                )
+            finally:
+                client_pool.put(worker_client)
+
+        with (
+            trace_path.open(file_mode, encoding="utf-8") as trace_handle,
+            ThreadPoolExecutor(max_workers=effective_workers) as pool,
+        ):
+            futures = [pool.submit(_worker, task) for task in pending_tasks]
+            for future in as_completed(futures):
+                trace = future.result()
+                line = json.dumps(trace.model_dump(mode="json"), ensure_ascii=False)
+                with write_lock:
+                    trace_handle.write(line)
+                    trace_handle.write("\n")
+                    trace_handle.flush()
+                    written_count += 1
+        return written_count, effective_workers, len(endpoint_urls)
+    finally:
+        for worker_client in worker_clients:
+            worker_client.close()
+
+
 def run_evaluation(
     config: EvalConfig,
     work_dir: Path,
@@ -418,10 +695,14 @@ def run_evaluation(
     scope_id: str | None = None,
     kb_title: str | None = None,
     inspect_chunks_sample: int = 20,
+    upload_batch_size: int = 20,
     poll_interval_seconds: float = 0.5,
     import_timeout_seconds: float = 180.0,
+    retrieve_workers: int = 1,
+    retrieve_base_urls: Sequence[str] | None = None,
+    resume: bool = False,
 ) -> RunSummary:
-    """Ingest prepared corpus into Knowledge Base via HTTP and record ``retrieval_trace.jsonl``."""
+    """Ingest prepared corpus into Knowledge Base via HTTP and stream ``retrieval_trace.jsonl``."""
     corpus_index_path = work_dir / "corpus_index.jsonl"
     questions_path = work_dir / "questions.jsonl"
     manifest_path = work_dir / "manifest.json"
@@ -485,68 +766,16 @@ def run_evaluation(
             effective_chunking["settings_version"] = int(settings_version)
         emb_model, emb_rev = _extract_embedding_metadata(settings_row)
 
-        mappings: list[IngestMappingEntry] = []
-        ingest_failures: list[IngestFailure] = []
-        doc_id_map: dict[str, str] = {}
-        published_revisions: set[int] = set()
-
-        for entry in corpus_entries:
-            file_path = _safe_corpus_path(corpus_root, entry.relative_path)
-            content_bytes = file_path.read_bytes()
-            idem_key = hashlib.sha256(f"{fingerprint}:{entry.doc_id}".encode()).hexdigest()[:64]
-            request_id: str | None = None
-            try:
-                uploaded = active_client.upload_document(
-                    active_scope_id,
-                    relative_path=entry.relative_path,
-                    content_bytes=content_bytes,
-                    idempotency_key=idem_key,
-                )
-                request_id = str(uploaded["request_id"])
-                status = active_client.wait_for_import(
-                    active_scope_id,
-                    request_id,
-                    poll_interval_seconds=poll_interval_seconds,
-                    timeout_seconds=import_timeout_seconds,
-                )
-                state = str(status.get("state") or "")
-                document_id = str(status.get("document_id") or uploaded.get("document_id") or "")
-                published_rev = status.get("published_revision")
-                if state == "completed":
-                    rev_int = int(published_rev) if published_rev is not None else None
-                    if rev_int is not None:
-                        published_revisions.add(rev_int)
-                    mapping = IngestMappingEntry(
-                        doc_id=entry.doc_id,
-                        relative_path=entry.relative_path,
-                        document_id=document_id or None,
-                        request_id=request_id,
-                        published_revision=rev_int,
-                        status="completed",
-                    )
-                    mappings.append(mapping)
-                    if document_id:
-                        doc_id_map[document_id] = entry.doc_id
-                    doc_id_map[entry.relative_path] = entry.doc_id
-                else:
-                    error_msg = str(status.get("error") or f"import ended in state={state!r}")
-                    ingest_failures.append(
-                        IngestFailure(
-                            doc_id=entry.doc_id,
-                            relative_path=entry.relative_path,
-                            request_id=request_id,
-                            error=error_msg,
-                        )
-                    )
-            except (KnowledgeBaseAPIError, ImportTimeoutError, ValueError) as exc:
-                ingest_failures.append(
-                    IngestFailure(
-                        doc_id=entry.doc_id,
-                        relative_path=entry.relative_path,
-                        request_id=request_id,
-                        error=str(exc),
-                    )
-                )
+        mappings, ingest_failures, doc_id_map, published_revisions = _ingest_corpus_batched(
+            active_client,
+            active_scope_id,
+            corpus_entries,
+            corpus_root=corpus_root,
+            fingerprint=fingerprint,
+            upload_batch_size=upload_batch_size,
+            poll_interval_seconds=poll_interval_seconds,
+            import_timeout_seconds=import_timeout_seconds,
+        )
 
         # Persist mapping and ingest failures immediately after upload phase.
         (work_dir / "doc_id_map.json").write_text(
@@ -572,46 +801,38 @@ def run_evaluation(
             )
 
         failed_doc_ids = {f.doc_id for f in ingest_failures}
-        traces: list[RetrievalTrace] = []
         retrieval_cfg = config.retrieval
-
-        for mode in retrieval_cfg.modes:
-            for top_k in retrieval_cfg.top_k:
-                for question in questions:
-                    t0 = time.perf_counter()
-                    response = active_client.retrieve(
-                        active_scope_id,
-                        query=question.question,
-                        mode=mode,
-                        limit=top_k,
-                        expand_document=retrieval_cfg.expand_document,
-                        expand_section=retrieval_cfg.expand_section,
-                        expand_links=retrieval_cfg.expand_links,
-                        include_outline=retrieval_cfg.include_outline,
-                    )
-                    latency_ms = (time.perf_counter() - t0) * 1000.0
-                    raw_hits = response.get("hits") or []
-                    parsed_hits, retrieved_ids, delivered_contexts = assemble_delivered_contexts(
-                        raw_hits,
-                        doc_id_map=doc_id_map,
-                        context_max_chars=retrieval_cfg.context_max_chars,
-                    )
-                    gold_ingested = not any(doc_id in failed_doc_ids for doc_id in question.reference_doc_ids)
-                    traces.append(
-                        RetrievalTrace(
-                            query_id=question.query_id,
-                            mode=mode,
-                            top_k=top_k,
-                            latency_ms=round(latency_ms, 3),
-                            hits=parsed_hits,
-                            retrieved_context_ids=retrieved_ids,
-                            retrieved_contexts=delivered_contexts,
-                            gold_docs_ingested=gold_ingested,
-                        )
-                    )
-
         trace_path = work_dir / "retrieval_trace.jsonl"
-        write_traces_jsonl(traces, trace_path)
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+
+        completed_keys: set[tuple[str, str, int]] = set()
+        if resume and trace_path.is_file():
+            for existing_trace in load_traces_jsonl(trace_path):
+                completed_keys.add((existing_trace.query_id, existing_trace.mode, existing_trace.top_k))
+
+        pending_tasks: list[tuple[RetrievalMode, int, EvalQuestion]] = [
+            (mode, top_k, question)
+            for mode in retrieval_cfg.modes
+            for top_k in retrieval_cfg.top_k
+            for question in questions
+            if (question.query_id, mode, top_k) not in completed_keys
+        ]
+
+        written_count, effective_workers, endpoint_count = _run_retrieval_tasks(
+            config,
+            active_scope_id,
+            pending_tasks,
+            trace_path=trace_path,
+            append_mode=bool(resume and completed_keys),
+            doc_id_map=doc_id_map,
+            failed_doc_ids=failed_doc_ids,
+            primary_client=active_client,
+            owns_primary_client=owns_client,
+            retrieve_workers=retrieve_workers,
+            retrieve_base_urls=retrieve_base_urls,
+        )
+
+        total_traces = len(completed_keys) + written_count
 
         manifest.git_commit = manifest.git_commit or _detect_git_commit()
         manifest.chunking = effective_chunking
@@ -623,6 +844,9 @@ def run_evaluation(
         if emb_rev:
             manifest.embedding_revision = emb_rev
         manifest.extra["scope_id"] = active_scope_id
+        manifest.extra["upload_batch_size"] = max(1, upload_batch_size)
+        manifest.extra["retrieve_workers"] = effective_workers
+        manifest.extra["retrieve_endpoints"] = endpoint_count
         if space_scope_id:
             manifest.extra["space_scope_id"] = space_scope_id
         if chunk_stats:
@@ -635,7 +859,7 @@ def run_evaluation(
             total_documents=len(corpus_entries),
             ingested_documents=len(mappings),
             failed_documents=len(ingest_failures),
-            total_traces=len(traces),
+            total_traces=total_traces,
             chunk_stats=chunk_stats,
             trace_path=str(trace_path),
             manifest_path=str(manifest_path),

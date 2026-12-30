@@ -20,10 +20,10 @@ import math
 
 import pytest
 
-pytest.importorskip("ir_measures")
-
 from powercontext_eval_knowledge_base_rag.ir_eval import resolve_retrieved_doc_ids, score_retrieval_traces
 from powercontext_eval_knowledge_base_rag.models import EvalQuestion, IngestFailure, RetrievalHit, RetrievalTrace
+
+pytest.importorskip("ir_measures")
 
 
 def test_document_deduplication_keeps_first_rank_and_computes_exact_ir() -> None:
@@ -228,3 +228,44 @@ def test_duplicate_or_unknown_trace_raises_value_error() -> None:
     t_unknown = RetrievalTrace(query_id="q_unknown", mode="fts", top_k=3)
     with pytest.raises(ValueError, match="unknown query_id"):
         score_retrieval_traces(questions, [t_unknown])
+
+
+def test_multi_cutoff_scoring_slices_single_top_k_trace() -> None:
+    questions = [
+        EvalQuestion(query_id="q1", question="Multi-cutoff query", reference_doc_ids=["d2", "d4"]),
+    ]
+    trace = RetrievalTrace(
+        query_id="q1",
+        mode="hybrid",
+        top_k=5,
+        hits=[
+            RetrievalHit(doc_id="d1", score=5.0, text="c1"),
+            RetrievalHit(doc_id="d2", score=4.0, text="c2"),
+            RetrievalHit(doc_id="d3", score=3.0, text="c3"),
+            RetrievalHit(doc_id="d4", score=2.0, text="c4"),
+            RetrievalHit(doc_id="d5", score=1.0, text="c5"),
+        ],
+        retrieved_context_ids=["d1", "d2", "d3", "d4", "d5"],
+        retrieved_contexts=["c1", "c2", "c3", "c4", "c5"],
+    )
+
+    evals, _ = score_retrieval_traces(
+        questions,
+        [trace],
+        metric_names=["recall", "mrr", "hit"],
+        cutoffs=[1, 3, 5],
+    )
+    assert [(ev.mode, ev.top_k, ev.source_top_k) for ev in evals] == [
+        ("hybrid", 1, 5),
+        ("hybrid", 3, 5),
+        ("hybrid", 5, None),
+    ]
+    by_k = {ev.top_k: ev.metrics for ev in evals}
+    assert by_k[1]["R@1"] == pytest.approx(0.0)
+    assert by_k[1]["Success@1"] == pytest.approx(0.0)
+    assert by_k[3]["R@3"] == pytest.approx(0.5)
+    assert by_k[3]["RR@3"] == pytest.approx(0.5)
+    assert by_k[5]["R@5"] == pytest.approx(1.0)
+
+    with pytest.raises(ValueError, match="exceeds available trace top_k"):
+        score_retrieval_traces(questions, [trace], cutoffs=[10])

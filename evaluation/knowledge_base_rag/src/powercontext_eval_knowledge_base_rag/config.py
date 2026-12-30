@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from powercontext_eval_knowledge_base_rag.models import RetrievalMode
 
-AdapterName = Literal["multihop_rag", "dureader_retrieval"]
+AdapterName = str
 IRMetricName = Literal["recall", "precision", "mrr", "map", "hit", "ndcg"]
 EvidenceAlgorithmName = Literal["whitespace_normalized_partial_ratio"]
 
@@ -36,16 +36,31 @@ class _StrictConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+KNOWN_ADAPTER_NAMES: frozenset[str] = frozenset({"multihop_rag", "dureader_retrieval"})
+
+
 class DatasetConfig(_StrictConfig):
     """Dataset selection and deterministic sampling configuration."""
 
-    adapter: AdapterName
+    adapter: AdapterName = Field(min_length=1)
     split: str | None = None
     sample_docs: int | None = Field(default=None, ge=1)
     sample_queries: int | None = Field(default=None, ge=1)
     background_pool_size: int | None = Field(default=None, ge=0)
     seed: int = 42
     cache_dir: str | None = None
+
+    @field_validator("adapter")
+    @classmethod
+    def _validate_registered_adapter(cls, value: str) -> str:
+        from powercontext_eval_knowledge_base_rag.adapters.base import list_adapters
+
+        normalized = value.strip()
+        allowed = KNOWN_ADAPTER_NAMES | set(list_adapters())
+        if normalized not in allowed:
+            supported = ", ".join(repr(name) for name in sorted(allowed))
+            raise ValueError(f"Unknown dataset adapter {value!r}. Supported adapters: {supported}")
+        return normalized
 
 
 class ServerConfig(_StrictConfig):

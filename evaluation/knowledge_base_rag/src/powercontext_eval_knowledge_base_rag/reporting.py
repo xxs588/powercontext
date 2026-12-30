@@ -38,6 +38,7 @@ from powercontext_eval_knowledge_base_rag.ir_eval import (
     IRConfigEvaluation,
     QuestionTypeSlice,
     UnanswerableSliceSummary,
+    _slice_trace_to_cutoff,
     score_retrieval_traces,
 )
 from powercontext_eval_knowledge_base_rag.models import (
@@ -267,6 +268,7 @@ def build_report(
     *,
     manifest: RunManifest | None = None,
     metric_names: Sequence[IRMetricName] = DEFAULT_IR_METRICS,
+    cutoffs: Sequence[int] | None = None,
     ingest_failures: Sequence[IngestFailure] = (),
     doc_id_map: Mapping[str, str] | None = None,
     evidence_diagnostics_enabled: bool = True,
@@ -281,11 +283,14 @@ def build_report(
         questions,
         traces,
         metric_names=metric_names,
+        cutoffs=cutoffs,
         ingest_failures=ingest_failures,
         doc_id_map=doc_id_map,
     )
 
     question_by_id = {q.query_id: q for q in questions}
+    has_any_evidence_sentences = any(q.has_answer and bool(q.reference_contexts) for q in questions)
+    effective_paper_protocol = paper_protocol_enabled and has_any_evidence_sentences
     grouped_traces: dict[tuple[RetrievalMode, int], dict[str, RetrievalTrace]] = {}
     for trace in traces:
         grouped_traces.setdefault((trace.mode, trace.top_k), {})[trace.query_id] = trace
@@ -313,7 +318,7 @@ def build_report(
         "classes": ["exact", "fuzzy", "missing"],
         "headline": "exact",
     }
-    if paper_protocol_enabled:
+    if effective_paper_protocol:
         base_manifest.paper_protocol_source = base_manifest.paper_protocol_source or paper_protocol_source
 
     total_docs = base_manifest.total_documents
@@ -337,7 +342,13 @@ def build_report(
 
     for ir_eval in ir_evaluations:
         key = config_label(ir_eval.mode, ir_eval.top_k)
-        traces_by_query = grouped_traces.get((ir_eval.mode, ir_eval.top_k), {})
+        source_k = ir_eval.source_top_k or ir_eval.top_k
+        raw_traces_by_query = grouped_traces.get((ir_eval.mode, source_k), {})
+        traces_by_query = (
+            {qid: _slice_trace_to_cutoff(tr, ir_eval.top_k) for qid, tr in raw_traces_by_query.items()}
+            if source_k != ir_eval.top_k
+            else raw_traces_by_query
+        )
 
         metrics_by_config.append(
             ConfigReportEntry(
@@ -369,7 +380,7 @@ def build_report(
             evidence_map[key] = EvidenceDiagnosticsCompact.from_summary(ev_summary)
             ev_by_query = {item.query_id: item for item in ev_summary.per_query}
 
-        if paper_protocol_enabled:
+        if effective_paper_protocol:
             paper_map[key] = evaluate_paper_protocol(
                 questions,
                 traces_by_query,
@@ -613,24 +624,30 @@ def render_markdown_report(report: EvaluationReport) -> str:
     if report.evidence_diagnostics:
         lines.append("## Appendix D: Evidence-Sentence Diagnostics (Internal Only)")
         lines.append("")
-        lines.append(
-            "> Evaluated verbatim on delivered `retrieved_contexts` without chunk concatenation. "
-            "Internal diagnostic only — not for cross-product ranking."
-        )
-        lines.append("")
-        lines.append(
-            "| Config | Coverage | Facts | Exact (Headline) | Fuzzy | Missing | Full-Exact Queries | Doc-Recalled Missing |"
-        )
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
-        for key, ev in report.evidence_diagnostics.items():
+        if not any(ev.queries_with_evidence > 0 for ev in report.evidence_diagnostics.values()):
             lines.append(
-                f"| `{key}` | {_fmt_pct(ev.evidence_coverage)} | {ev.total_evidence_sentences} | "
-                f"{ev.exact_count} ({_fmt_pct(ev.exact_rate)}) | "
-                f"{ev.fuzzy_count} ({_fmt_pct(ev.fuzzy_rate)}) | "
-                f"{ev.missing_count} ({_fmt_pct(ev.missing_rate)}) | "
-                f"{_fmt_pct(ev.full_exact_query_rate)} | {len(ev.doc_recalled_missing_query_ids)} |"
+                "> Skipped: this dataset provides no `reference_contexts` evidence sentences (`coverage = 0.00%`)."
             )
-        lines.append("")
+            lines.append("")
+        else:
+            lines.append(
+                "> Evaluated verbatim on delivered `retrieved_contexts` without chunk concatenation. "
+                "Internal diagnostic only — not for cross-product ranking."
+            )
+            lines.append("")
+            lines.append(
+                "| Config | Coverage | Facts | Exact (Headline) | Fuzzy | Missing | Full-Exact Queries | Doc-Recalled Missing |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+            for key, ev in report.evidence_diagnostics.items():
+                lines.append(
+                    f"| `{key}` | {_fmt_pct(ev.evidence_coverage)} | {ev.total_evidence_sentences} | "
+                    f"{ev.exact_count} ({_fmt_pct(ev.exact_rate)}) | "
+                    f"{ev.fuzzy_count} ({_fmt_pct(ev.fuzzy_rate)}) | "
+                    f"{ev.missing_count} ({_fmt_pct(ev.missing_rate)}) | "
+                    f"{_fmt_pct(ev.full_exact_query_rate)} | {len(ev.doc_recalled_missing_query_ids)} |"
+                )
+            lines.append("")
 
     # Appendix E: Bad Cases.
     configs_with_bad = {key: cases for key, cases in report.bad_cases.items() if cases}

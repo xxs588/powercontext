@@ -23,6 +23,7 @@ from typing import Annotated
 import typer
 from pydantic import ValidationError
 
+from powercontext_eval_knowledge_base_rag.adapters import get_adapter, get_adapter_capabilities, list_adapters
 from powercontext_eval_knowledge_base_rag.config import (
     DEFAULT_IR_METRICS,
     EvalConfig,
@@ -46,6 +47,16 @@ app = typer.Typer(
     no_args_is_help=True,
     help="Phase 1 (non-LLM) Knowledge Base RAG retrieval evaluation CLI.",
 )
+
+
+@app.command("list-adapters")
+def list_adapters_cmd() -> None:
+    """List registered dataset adapters and their declarative capabilities."""
+    items = []
+    for name in list_adapters():
+        adapter = get_adapter(name)
+        items.append({"name": adapter.name, "capabilities": get_adapter_capabilities(adapter).model_dump(mode="json")})
+    typer.echo(json.dumps(items, ensure_ascii=False, indent=2))
 
 
 @app.command("validate-config")
@@ -110,6 +121,10 @@ def run_cmd(
         int,
         typer.Option("--inspect-chunks", min=0, help="Number of ingested documents to inspect for chunk statistics."),
     ] = 20,
+    upload_batch_size: Annotated[
+        int,
+        typer.Option("--upload-batch-size", min=1, help="Number of documents uploaded per batch before polling."),
+    ] = 20,
     poll_interval: Annotated[
         float,
         typer.Option("--poll-interval", min=0.01, help="Polling interval (seconds) for async import completion."),
@@ -118,6 +133,21 @@ def run_cmd(
         float,
         typer.Option("--import-timeout", min=1.0, help="Per-document import timeout in seconds."),
     ] = 180.0,
+    retrieve_workers: Annotated[
+        int,
+        typer.Option("--retrieve-workers", min=1, help="Concurrent worker threads for POST /retrieve calls."),
+    ] = 1,
+    retrieve_urls: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--retrieve-url",
+            help="Repeatable read-only server base URLs to fan out concurrent retrieval requests across shards.",
+        ),
+    ] = None,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume/--no-resume", help="Resume retrieval from an existing retrieval_trace.jsonl."),
+    ] = False,
 ) -> None:
     """Ingest prepared corpus via production Knowledge Base HTTP API and save ``retrieval_trace.jsonl``."""
     try:
@@ -128,8 +158,12 @@ def run_cmd(
             scope_id=scope_id,
             kb_title=kb_title,
             inspect_chunks_sample=inspect_chunks,
+            upload_batch_size=upload_batch_size,
             poll_interval_seconds=poll_interval,
             import_timeout_seconds=import_timeout,
+            retrieve_workers=retrieve_workers,
+            retrieve_base_urls=retrieve_urls,
+            resume=resume,
         )
     except (ValidationError, ValueError, TypeError, RuntimeError, TimeoutError, OSError) as error:
         typer.echo(f"Evaluation run failed: {error}", err=True)
@@ -175,6 +209,10 @@ def score_cmd(
     metrics: Annotated[
         list[str] | None,
         typer.Option("--metric", help="Repeatable IR metric name (recall, precision, mrr, map, hit, ndcg)."),
+    ] = None,
+    cutoffs: Annotated[
+        list[int] | None,
+        typer.Option("--cutoff", help="Repeatable IR cutoff K (slices from trace top_k >= K when needed)."),
     ] = None,
     evidence_threshold: Annotated[
         float | None,
@@ -249,11 +287,18 @@ def score_cmd(
             else (parsed_config.ir.paper_protocol if parsed_config is not None else False)
         )
 
+        effective_cutoffs: list[int] | None = (
+            list(dict.fromkeys(cutoffs))
+            if cutoffs
+            else (list(parsed_config.ir.cutoffs) if parsed_config is not None and parsed_config.ir.cutoffs else None)
+        )
+
         report = build_report(
             questions,
             traces,
             manifest=manifest,
             metric_names=effective_metrics,
+            cutoffs=effective_cutoffs,
             ingest_failures=ingest_failures,
             doc_id_map=doc_id_map,
             evidence_diagnostics_enabled=ev_enabled,
@@ -293,6 +338,25 @@ def run_all_cmd(
         int,
         typer.Option("--inspect-chunks", min=0, help="Number of ingested documents to inspect for chunk statistics."),
     ] = 20,
+    upload_batch_size: Annotated[
+        int,
+        typer.Option("--upload-batch-size", min=1, help="Number of documents uploaded per batch before polling."),
+    ] = 20,
+    retrieve_workers: Annotated[
+        int,
+        typer.Option("--retrieve-workers", min=1, help="Concurrent worker threads for POST /retrieve calls."),
+    ] = 1,
+    retrieve_urls: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--retrieve-url",
+            help="Repeatable read-only server base URLs to fan out concurrent retrieval requests across shards.",
+        ),
+    ] = None,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume/--no-resume", help="Resume retrieval from an existing retrieval_trace.jsonl."),
+    ] = False,
     bad_case_limit: Annotated[
         int,
         typer.Option("--bad-case-limit", min=0, help="Max bad-case samples included per config."),
@@ -307,6 +371,10 @@ def run_all_cmd(
             work_dir,
             scope_id=scope_id,
             inspect_chunks_sample=inspect_chunks,
+            upload_batch_size=upload_batch_size,
+            retrieve_workers=retrieve_workers,
+            retrieve_base_urls=retrieve_urls,
+            resume=resume,
         )
         questions = load_questions_jsonl(work_dir / "questions.jsonl")
         traces = load_traces_jsonl(work_dir / "retrieval_trace.jsonl")
@@ -321,6 +389,7 @@ def run_all_cmd(
             traces,
             manifest=manifest,
             metric_names=parsed.ir.metrics,
+            cutoffs=parsed.ir.cutoffs,
             ingest_failures=ingest_failures,
             doc_id_map=doc_id_map,
             evidence_diagnostics_enabled=parsed.evidence_diagnostics.enabled,

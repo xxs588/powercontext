@@ -109,6 +109,7 @@ class IRConfigEvaluation(BaseModel):
 
     mode: RetrievalMode
     top_k: int
+    source_top_k: int | None = None
     num_queries: int
     skipped_no_reference_queries: int = 0
     metrics: dict[str, float]
@@ -252,7 +253,7 @@ def _evaluate_qrels_run(
     """Compute exact per-query and aggregate IR scores, pinning missing/empty queries to 0.0."""
     labels = [label for label, _ in measure_specs]
     if not qrels:
-        return {label: 0.0 for label in labels}, {}
+        return dict.fromkeys(labels, 0.0), {}
 
     ir_measures = _require_ir_measures()
     measure_objs = [obj for _, obj in measure_specs]
@@ -262,7 +263,7 @@ def _evaluate_qrels_run(
 
     # Pre-initialize every answerable query in qrels with 0.0 for every measure so that
     # empty-result queries can never be silently dropped or turn into NaN regardless of provider.
-    per_query: dict[str, dict[str, float]] = {query_id: {label: 0.0 for label in labels} for query_id in qrels}
+    per_query: dict[str, dict[str, float]] = {query_id: dict.fromkeys(labels, 0.0) for query_id in qrels}
 
     for item in evaluator.iter_calc(run):
         if item.query_id not in per_query:
@@ -324,11 +325,38 @@ def _summarize_unanswerable_slice(
     )
 
 
+def _slice_trace_to_cutoff(trace: RetrievalTrace, cutoff: int) -> RetrievalTrace:
+    if trace.top_k <= cutoff:
+        return trace
+    sliced_hits = list(trace.hits[:cutoff])
+    sliced_contexts = list(trace.retrieved_contexts[:cutoff])
+    # Derive document IDs from sliced hits when present so cutoff slicing stays faithful to top-K hits.
+    if sliced_hits:
+        sliced_doc_ids: list[str] = []
+        seen: set[str] = set()
+        for hit in sliced_hits:
+            candidate = hit.doc_id or hit.document_id or hit.relative_path
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                sliced_doc_ids.append(candidate)
+    else:
+        sliced_doc_ids = list(trace.retrieved_context_ids[:cutoff])
+    return trace.model_copy(
+        update={
+            "top_k": cutoff,
+            "hits": sliced_hits,
+            "retrieved_context_ids": sliced_doc_ids,
+            "retrieved_contexts": sliced_contexts,
+        }
+    )
+
+
 def score_retrieval_traces(
     questions: Sequence[EvalQuestion],
     traces: Sequence[RetrievalTrace],
     *,
     metric_names: Sequence[IRMetricName] = DEFAULT_IR_METRICS,
+    cutoffs: Sequence[int] | None = None,
     ingest_failures: Sequence[IngestFailure] = (),
     doc_id_map: Mapping[str, str] | None = None,
 ) -> tuple[list[IRConfigEvaluation], IRRuntimeInfo]:
@@ -341,6 +369,9 @@ def score_retrieval_traces(
       in ``empty_result_queries``.
     - Retains queries affected by ``ingest_failures`` in primary metrics and also computes
       ``metrics_excluding_ingest_failures``.
+    - When ``cutoffs`` is provided, evaluates each mode at every requested cutoff ``K`` by using
+      an exact ``top_k == K`` trace group when present, or slicing from the smallest available
+      ``top_k >= K`` trace group.
     """
     question_by_id: dict[str, EvalQuestion] = {}
     for question in questions:
@@ -365,16 +396,42 @@ def score_retrieval_traces(
     answerable_questions = [q for q in questions if q.has_answer]
     unanswerable_questions = [q for q in questions if not q.has_answer]
 
-    sorted_keys = sorted(
-        grouped_traces.keys(),
-        key=lambda item: (_MODE_SORT_ORDER.get(item[0], 99), item[0], item[1]),
-    )
+    eval_plan: list[tuple[RetrievalMode, int, int]] = []
+    if cutoffs is None:
+        sorted_keys = sorted(
+            grouped_traces.keys(),
+            key=lambda item: (_MODE_SORT_ORDER.get(item[0], 99), item[0], item[1]),
+        )
+        eval_plan = [(mode, top_k, top_k) for mode, top_k in sorted_keys]
+    else:
+        normalized_cutoffs = sorted(dict.fromkeys(int(c) for c in cutoffs))
+        if not normalized_cutoffs or any(c < 1 for c in normalized_cutoffs):
+            raise ValueError("cutoffs must contain positive integers >= 1")
+        top_ks_by_mode: dict[RetrievalMode, list[int]] = {}
+        for mode, top_k in grouped_traces:
+            top_ks_by_mode.setdefault(mode, []).append(top_k)
+        sorted_modes = sorted(top_ks_by_mode.keys(), key=lambda m: (_MODE_SORT_ORDER.get(m, 99), m))
+        for mode in sorted_modes:
+            available = sorted(top_ks_by_mode[mode])
+            for cutoff in normalized_cutoffs:
+                eligible = [k for k in available if k >= cutoff]
+                if not eligible:
+                    raise ValueError(
+                        f"Requested cutoff K={cutoff} for mode={mode!r} exceeds available trace top_k={available}."
+                    )
+                source_k = cutoff if cutoff in available else eligible[0]
+                eval_plan.append((mode, cutoff, source_k))
 
     evaluations: list[IRConfigEvaluation] = []
     all_measure_labels: list[str] = []
 
-    for mode, top_k in sorted_keys:
-        traces_by_query = grouped_traces[(mode, top_k)]
+    for mode, top_k, source_top_k in eval_plan:
+        raw_traces_by_query = grouped_traces[(mode, source_top_k)]
+        traces_by_query = (
+            {qid: _slice_trace_to_cutoff(tr, top_k) for qid, tr in raw_traces_by_query.items()}
+            if source_top_k != top_k
+            else raw_traces_by_query
+        )
         measure_specs = _build_measures(metric_names, top_k)
         labels = [label for label, _ in measure_specs]
         for label in labels:
@@ -463,6 +520,7 @@ def score_retrieval_traces(
             IRConfigEvaluation(
                 mode=mode,
                 top_k=top_k,
+                source_top_k=source_top_k if source_top_k != top_k else None,
                 num_queries=num_scored,
                 skipped_no_reference_queries=skipped_no_ref,
                 metrics=aggregate,
