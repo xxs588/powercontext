@@ -1,0 +1,19 @@
+dataset:
+  adapter: dureader_retrieval
+  split: dev
+  sample_queries: 20
+  background_pool_size: 100
+  seed: 42
+
+server:
+  base_url: http://127.0.0.1:8123
+
+retrieval:
+  modes:
+    - fts
+    - vector
+    - hybrid
+  top_k:
+    - 3
+    - 5
+    - 10

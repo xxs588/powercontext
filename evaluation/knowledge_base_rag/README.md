@@ -9,6 +9,12 @@ Offline-recomputable Phase 1 (non-LLM retrieval) evaluation suite for the PowerC
   - `multihop_rag` ([MultiHop-RAG](https://github.com/yixuantt/MultiHop-RAG), `ODC-BY`): validates URL uniqueness,
     evidence URL alignment, and verbatim `fact` substring alignment; renders Markdown preserving `title`, `Source`,
     `Published`, and verbatim `body`; supports deterministic `sample_docs` + `seed` sampling.
+  - `dureader_retrieval` ([MTEB DuRetrieval](https://huggingface.co/datasets/mteb/DuRetrieval)): pins the `dev`
+    revision, validates corpus/query/relevance IDs, maps binary `score == 1` qrels, and supports deterministic
+    query sampling with a background negative pool. With no sampling values in the dataset config, the adapter uses
+    defaults of 200 queries and 1,000 background negatives; the seed is recorded in the manifest.
+    Non-empty titles become a Markdown level-one heading, while empty titles add no heading and passage text remains
+    verbatim in the UTF-8 Markdown bytes (the current production parser does not accept standalone TXT).
 - **Production HTTP runner (`run`)**:
   - Drives the live Knowledge Base plugin strictly through `/v1/plugins/knowledge-base/api` (`GET /me/default-space` →
     `POST /knowledge-bases` → optional `PATCH /scopes/{scope_id}/settings` → `POST /scopes/{scope_id}/uploads` →
@@ -67,8 +73,21 @@ uv run --project evaluation --extra knowledge-base-rag kb-rag-eval run-all \
   --work-dir .artifacts/kb-eval/multihop_smoke
 ```
 
-Use `--source-dir <path>` on `prepare` or `run-all` if `corpus.json` and `MultiHopRAG.json` are already downloaded
-locally.
+Use `--source-dir <path>` on `prepare` or `run-all` if raw dataset files are already downloaded locally. For
+DuReader, the directory must contain `corpus/`, `queries/`, and `data/` Parquet files. Without `--source-dir`, the
+adapter downloads its pinned revision into the run work directory.
+
+If an ingestion run is interrupted, restart `run` with `--resume` and the same `--work-dir`. The runner records the
+resume identity before ingestion starts and checks the dataset, corpus, questions, scope, effective chunking,
+embedding metadata, and retrieval configuration before reusing any prior state. If the previous manifest recorded a
+scope, it is reused automatically; pass `--scope-id` when resuming a run whose scope cannot be recovered from the
+manifest.
+
+Completed mappings are checkpointed atomically as each import reaches a published revision and are reused only when
+their request ID, document ID, relative path, and published revision are present. Failed or incomplete documents are
+retried with the same deterministic idempotency key. Older flat `doc_id_map.json` files remain readable for scoring,
+but contain no published revision and are never reused for ingestion resume. A changed identity requires a fresh
+work directory or an explicit non-resume run.
 
 ## Development & Tests
 

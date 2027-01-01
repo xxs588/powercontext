@@ -40,8 +40,18 @@ capture-ownership = ["powercontext[server]"]
 knowledge-base-rag = [
   "httpx>=0.28,<1",
   "ir-measures>=0.4,<0.5",
+  "pyarrow>=18,<23",
   "pytrec-eval-terrier>=0.5.6",
   "pyyaml>=6,<7",
+  "rapidfuzz>=3,<4",
+]
+knowledge-base-rag-llm = [
+  "httpx>=0.28,<1",
+  "ir-measures>=0.4,<0.5",
+  "openai>=1.50",
+  "pytrec-eval-terrier>=0.5.6",
+  "pyyaml>=6,<7",
+  "ragas>=0.4,<0.5",
   "rapidfuzz>=3,<4",
 ]
 

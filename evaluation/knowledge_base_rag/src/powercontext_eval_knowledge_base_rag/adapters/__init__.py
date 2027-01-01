@@ -17,21 +17,33 @@
 from __future__ import annotations
 
 from powercontext_eval_knowledge_base_rag.adapters.base import (
+    AdapterCapabilities,
     DatasetAdapter,
     PreparedDataset,
+    download_file,
     get_adapter,
+    get_adapter_capabilities,
+    list_adapters,
+    register_adapter,
     sample_documents_with_questions,
+    sample_queries_with_background_pool,
     sha256_bytes,
     sha256_file,
 )
 from powercontext_eval_knowledge_base_rag.adapters.multihop_rag import MultiHopRAGAdapter
 
 __all__ = [
+    "AdapterCapabilities",
     "DatasetAdapter",
     "MultiHopRAGAdapter",
     "PreparedDataset",
+    "download_file",
     "get_adapter",
+    "get_adapter_capabilities",
+    "list_adapters",
+    "register_adapter",
     "sample_documents_with_questions",
+    "sample_queries_with_background_pool",
     "sha256_bytes",
     "sha256_file",
 ]

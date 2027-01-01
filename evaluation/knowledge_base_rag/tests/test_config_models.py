@@ -26,18 +26,26 @@ from powercontext_eval_knowledge_base_rag.config import EvalConfig, load_config
 from powercontext_eval_knowledge_base_rag.models import (
     CorpusDocument,
     EvalQuestion,
+    GenerationTrace,
     IngestFailure,
     IngestMappingEntry,
+    RagasSampleTrace,
     RetrievalHit,
     RetrievalTrace,
     RunManifest,
     load_doc_id_map_json,
+    load_generation_traces_jsonl,
     load_ingest_failures_json,
     load_manifest_json,
     load_questions_jsonl,
+    load_ragas_traces_jsonl,
     load_traces_jsonl,
+    recover_generation_traces_jsonl,
+    recover_ragas_traces_jsonl,
+    write_generation_traces_jsonl,
     write_manifest_json,
     write_questions_jsonl,
+    write_ragas_traces_jsonl,
     write_traces_jsonl,
 )
 
@@ -67,9 +75,17 @@ def test_minimal_yaml_config_applies_rfc_defaults(tmp_path: Path) -> None:
     assert cfg.effective_cutoffs() == [3, 5, 10]
     assert cfg.evidence_diagnostics.enabled is True
     assert cfg.evidence_diagnostics.threshold == 0.85
+    assert cfg.generation.enabled is False
+    assert cfg.ragas.enabled is False
 
 
-def test_config_rejects_plaintext_api_key_and_phase2_llm_fields() -> None:
+def test_dureader_configs_enable_evidence_coverage_reporting() -> None:
+    for name in ("dureader_retrieval.yaml", "dureader_retrieval_smoke.yaml"):
+        cfg = load_config(Path(__file__).parents[1] / "configs" / name)
+        assert cfg.evidence_diagnostics.enabled is True
+
+
+def test_config_rejects_plaintext_api_key_and_unknown_fields() -> None:
     with pytest.raises(ValidationError):
         EvalConfig.model_validate(
             {
@@ -83,7 +99,7 @@ def test_config_rejects_plaintext_api_key_and_phase2_llm_fields() -> None:
             {
                 "dataset": {"adapter": "multihop_rag"},
                 "server": {"base_url": "http://127.0.0.1:8123"},
-                "ragas": {"llm_metrics_enabled": True},
+                "unknown_section": {"enabled": True},
             }
         )
 
@@ -92,9 +108,90 @@ def test_config_rejects_plaintext_api_key_and_phase2_llm_fields() -> None:
             {
                 "dataset": {"adapter": "multihop_rag"},
                 "server": {"base_url": "http://127.0.0.1:8123"},
+                "generation": {"enabled": True, "llm": {"model": "gpt-4o-mini", "api_key": "sk-leak"}},
+            }
+        )
+
+    with pytest.raises(ValidationError):
+        EvalConfig.model_validate(
+            {
+                "dataset": {"adapter": "multihop_rag"},
+                "server": {"base_url": "http://127.0.0.1:8123"},
+                "ragas": {"enabled": True, "llm": {"model": "gpt-4o-mini", "api_key": "sk-leak"}},
+            }
+        )
+
+    with pytest.raises(ValidationError, match="Secret field"):
+        EvalConfig.model_validate(
+            {
+                "dataset": {"adapter": "multihop_rag"},
+                "server": {"base_url": "http://127.0.0.1:8123"},
+                "ragas": {
+                    "enabled": True,
+                    "llm": {"model": "gpt-4o-mini", "extra_body": {"api_key": "sk-nested-leak"}},
+                },
+            }
+        )
+
+
+def test_phase2_generation_and_ragas_config_validation() -> None:
+    # Enabled generation/ragas require llm config.
+    with pytest.raises(ValidationError, match="generation.llm"):
+        EvalConfig.model_validate(
+            {
+                "dataset": {"adapter": "multihop_rag"},
+                "server": {"base_url": "http://127.0.0.1:8123"},
                 "generation": {"enabled": True},
             }
         )
+
+    with pytest.raises(ValidationError, match="ragas.llm"):
+        EvalConfig.model_validate(
+            {
+                "dataset": {"adapter": "multihop_rag"},
+                "server": {"base_url": "http://127.0.0.1:8123"},
+                "ragas": {"enabled": True},
+            }
+        )
+
+    # answer_relevancy requires embeddings.
+    with pytest.raises(ValidationError, match="ragas.embeddings"):
+        EvalConfig.model_validate(
+            {
+                "dataset": {"adapter": "multihop_rag"},
+                "server": {"base_url": "http://127.0.0.1:8123"},
+                "ragas": {
+                    "enabled": True,
+                    "metrics": ["answer_relevancy"],
+                    "llm": {"model": "gpt-4o-mini"},
+                },
+            }
+        )
+
+    # MultiHop-RAG short answers must not be fed to ContextRecall directly (RFC 3449 §5.4).
+    with pytest.raises(ValidationError, match="ContextRecall"):
+        EvalConfig.model_validate(
+            {
+                "dataset": {"adapter": "multihop_rag"},
+                "server": {"base_url": "http://127.0.0.1:8123"},
+                "ragas": {
+                    "enabled": True,
+                    "metrics": ["context_recall"],
+                    "context_recall_reference_source": "reference_answer",
+                    "llm": {"model": "gpt-4o-mini"},
+                },
+            }
+        )
+
+    # Built-in Phase 2 YAML configs load cleanly.
+    pytest.importorskip("yaml")
+    configs_dir = Path(__file__).resolve().parent.parent / "configs"
+    for filename in ("multihop_rag_smoke_ragas.yaml", "multihop_rag_ragas.yaml"):
+        cfg = load_config(configs_dir / filename)
+        assert cfg.generation.enabled is True
+        assert cfg.ragas.enabled is True
+        assert cfg.generation.llm is not None
+        assert cfg.ragas.llm is not None
 
 
 def test_chunking_validation_rejects_overlap_ge_max_chars() -> None:
@@ -119,6 +216,18 @@ def test_run_manifest_rejects_secret_keys_but_allows_env_var_name() -> None:
         RunManifest(
             dataset_name="MultiHop-RAG",
             extra={"nested": {"api_key": "secret-value"}},
+        )
+
+    with pytest.raises(ValidationError, match="Secret field"):
+        RunManifest(
+            dataset_name="MultiHop-RAG",
+            ragas={"api_key": "sk-secret"},
+        )
+
+    with pytest.raises(ValidationError, match="Secret field"):
+        RunManifest(
+            dataset_name="MultiHop-RAG",
+            generation={"authorization": "Bearer sk-secret"},
         )
 
 
@@ -191,3 +300,52 @@ def test_jsonl_and_json_roundtrip_preserves_utf8(tmp_path: Path) -> None:
     list_map_path = tmp_path / "doc_id_map_list.json"
     list_map_path.write_text(json.dumps([e.model_dump(mode="json") for e in entries]), encoding="utf-8")
     assert load_doc_id_map_json(list_map_path) == {"srv_1": "doc-zh-1", "news/zh_001.md": "doc-zh-1"}
+
+    # Phase 2 GenerationTrace and RagasSampleTrace roundtrip + torn trailing record recovery.
+    gen_traces = [
+        GenerationTrace(
+            query_id="q1",
+            mode="hybrid",
+            top_k=5,
+            response="根据上下文，混合检索结合全文与向量召回。",
+            prompt_version="kb-rag-gen-v1",
+            model="gpt-4o-mini",
+            latency_ms=125.0,
+            prompt_tokens=100,
+            completion_tokens=20,
+            total_tokens=120,
+        )
+    ]
+    g_path = tmp_path / "generation_trace.jsonl"
+    write_generation_traces_jsonl(gen_traces, g_path)
+    assert "混合检索结合全文" in g_path.read_text(encoding="utf-8")
+    assert load_generation_traces_jsonl(g_path) == gen_traces
+
+    with g_path.open("ab") as handle:
+        handle.write(b'{"query_id": "torn')
+    recovered_gen, dropped_gen = recover_generation_traces_jsonl(g_path)
+    assert recovered_gen == gen_traces
+    assert dropped_gen > 0
+
+    ragas_traces = [
+        RagasSampleTrace(
+            query_id="q1",
+            mode="hybrid",
+            top_k=5,
+            repeat_index=0,
+            metric="AnswerAccuracy",
+            value=1.0,
+            reason="完全一致",
+            latency_ms=88.5,
+        )
+    ]
+    r_path = tmp_path / "ragas_trace.jsonl"
+    write_ragas_traces_jsonl(ragas_traces, r_path)
+    assert "完全一致" in r_path.read_text(encoding="utf-8")
+    assert load_ragas_traces_jsonl(r_path) == ragas_traces
+
+    with r_path.open("ab") as handle:
+        handle.write(b'{"query_id": "torn')
+    recovered_ragas, dropped_ragas = recover_ragas_traces_jsonl(r_path)
+    assert recovered_ragas == ragas_traces
+    assert dropped_ragas > 0
