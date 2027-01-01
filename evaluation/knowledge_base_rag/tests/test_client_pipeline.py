@@ -68,6 +68,7 @@ class _FakeKBServer:
         self.docs_by_id: dict[str, dict[str, Any]] = {}
         self.poll_counts: dict[str, int] = {}
         self.requests_by_id: dict[str, dict[str, Any]] = {}
+        self.upload_calls = 0
         self.seen_auth_headers: list[str | None] = []
         self.patch_calls: list[dict[str, Any]] = []
 
@@ -144,6 +145,7 @@ class _FakeKBServer:
             )
 
         if request.method == "POST" and rel == "/scopes/kb_scope_1/uploads":
+            self.upload_calls += 1
             relative_path = request.url.params["relative_path"]
             idem_key = request.url.params["idempotency_key"]
             assert request.headers.get("Content-Type") == "application/octet-stream"
@@ -399,6 +401,46 @@ def test_end_to_end_prepare_run_score_against_mock_kb_server(tmp_path: Path, mon
     # expand_document=True pulled Alpha's second chunk into delivered_contexts -> exact evidence match!
     assert payload["evidence_diagnostics"]["hybrid@k=3"]["exact_count"] == 2
     assert payload["unanswerable_slice"]["hybrid@k=3"]["total_queries"] == 1
+
+
+def test_resume_reuses_completed_ingestion_mappings(tmp_path: Path) -> None:
+    raw_dir = _write_small_multihop_raw(tmp_path / "raw")
+    work_dir = tmp_path / "work"
+    cfg = EvalConfig(
+        dataset=DatasetConfig(adapter="multihop_rag", seed=42),
+        server=ServerConfig(base_url="http://mock.local:8123"),
+        retrieval=RetrievalConfig(modes=["fts"], top_k=[3]),
+    )
+    fake_server = _FakeKBServer()
+    transport = httpx.MockTransport(fake_server.handler)
+
+    with KnowledgeBaseClient(cfg.server, transport=transport, retry_backoff_seconds=0.0) as client:
+        prepare_dataset(cfg, work_dir, source_dir=raw_dir)
+        first = run_evaluation(
+            cfg,
+            work_dir,
+            client=client,
+            inspect_chunks_sample=0,
+            poll_interval_seconds=0.01,
+            import_timeout_seconds=10.0,
+        )
+        first_upload_calls = fake_server.upload_calls
+        second = run_evaluation(
+            cfg,
+            work_dir,
+            client=client,
+            scope_id=first.scope_id,
+            inspect_chunks_sample=0,
+            poll_interval_seconds=0.01,
+            import_timeout_seconds=10.0,
+            resume=True,
+        )
+
+    assert first_upload_calls == 3
+    assert fake_server.upload_calls == first_upload_calls
+    assert second.ingested_documents == first.ingested_documents == 3
+    mappings = json.loads((work_dir / "doc_id_map.json").read_text(encoding="utf-8"))
+    assert all(item["request_id"] and item["published_revision"] == 1 for item in mappings)
 
 
 def test_assemble_delivered_contexts_respects_context_max_chars_and_expansion() -> None:

@@ -434,3 +434,11 @@ def load_doc_id_map_json(path: Path) -> dict[str, str]:
             mapping[entry.relative_path] = entry.doc_id
         return mapping
     raise ValueError(f"Unsupported doc_id map format in {path}; expected object or list")
+
+
+def load_ingest_mappings_json(path: Path) -> list[IngestMappingEntry]:
+    """Load persisted ingestion mappings used to resume an interrupted run."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise TypeError(f"Expected a JSON list of ingestion mappings in {path}")
+    return [IngestMappingEntry.model_validate(item) for item in raw]

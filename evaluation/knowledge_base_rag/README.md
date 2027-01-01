@@ -77,6 +77,10 @@ Use `--source-dir <path>` on `prepare` or `run-all` if raw dataset files are alr
 DuReader, the directory must contain `corpus/`, `queries/`, and `data/` Parquet files. Without `--source-dir`, the
 adapter downloads its pinned revision into the run work directory.
 
+If an ingestion run is interrupted, restart `run` with `--resume` and the same `--work-dir` and `--scope-id`.
+Completed mappings are checkpointed after each document and reused only when their request ID and published revision
+are present. Incomplete mappings are uploaded again through the existing idempotency key.
+
 ## Development & Tests
 
 ```bash
