@@ -434,3 +434,19 @@ def load_doc_id_map_json(path: Path) -> dict[str, str]:
             mapping[entry.relative_path] = entry.doc_id
         return mapping
     raise ValueError(f"Unsupported doc_id map format in {path}; expected object or list")
+
+
+def load_ingest_mappings_json(path: Path) -> list[IngestMappingEntry]:
+    """Load persisted ingestion mappings used to resume an interrupted run.
+
+    Older runs stored ``doc_id_map.json`` as a flat lookup object.  That format
+    has no request or published revision and therefore cannot safely resume an
+    ingestion; treat it as an empty reusable checkpoint while keeping it valid
+    for report loading through :func:`load_doc_id_map_json`.
+    """
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        return []
+    if not isinstance(raw, list):
+        raise TypeError(f"Expected a JSON list of ingestion mappings in {path}")
+    return [IngestMappingEntry.model_validate(item) for item in raw]
