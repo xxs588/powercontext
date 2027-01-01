@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Typer CLI for Phase 1 Knowledge Base RAG evaluation (``kb-rag-eval``)."""
+"""Typer CLI for Knowledge Base RAG evaluation (``kb-rag-eval``)."""
 
 from __future__ import annotations
 
@@ -29,23 +29,31 @@ from powercontext_eval_knowledge_base_rag.config import (
     EvalConfig,
     IRConfig,
     IRMetricName,
+    RagasConfig,
+    RagasMetricName,
     load_config,
 )
+from powercontext_eval_knowledge_base_rag.generator import generate_answers
 from powercontext_eval_knowledge_base_rag.models import (
+    GenerationTrace,
     IngestFailure,
+    RagasSampleTrace,
     RunManifest,
     load_doc_id_map_json,
+    load_generation_traces_jsonl,
     load_ingest_failures_json,
     load_manifest_json,
     load_questions_jsonl,
+    load_ragas_traces_jsonl,
     load_traces_jsonl,
 )
 from powercontext_eval_knowledge_base_rag.pipeline import prepare_dataset, run_evaluation
+from powercontext_eval_knowledge_base_rag.ragas_eval import run_ragas_evaluation
 from powercontext_eval_knowledge_base_rag.reporting import build_report, write_report_artifacts
 
 app = typer.Typer(
     no_args_is_help=True,
-    help="Phase 1 (non-LLM) Knowledge Base RAG retrieval evaluation CLI.",
+    help="Knowledge Base RAG evaluation CLI (Phase 1 IR + Phase 2 Ragas).",
 )
 
 
@@ -230,8 +238,22 @@ def score_cmd(
         int,
         typer.Option("--bad-case-limit", min=0, help="Max bad-case samples included per config."),
     ] = 20,
+    generation_traces_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--generation-traces", exists=True, dir_okay=False, help="Override path to generation_trace.jsonl."
+        ),
+    ] = None,
+    ragas_traces_path: Annotated[
+        Path | None,
+        typer.Option("--ragas-traces", exists=True, dir_okay=False, help="Override path to ragas_trace.jsonl."),
+    ] = None,
+    no_ragas: Annotated[
+        bool,
+        typer.Option("--no-ragas", help="Skip merging saved ragas_trace.jsonl into offline reports."),
+    ] = False,
 ) -> None:
-    """Score a saved ``retrieval_trace.jsonl`` offline and write ``report.json`` + ``report.md``."""
+    """Score a saved ``retrieval_trace.jsonl`` offline (merging saved ``ragas_trace.jsonl`` if present)."""
     try:
         parsed_config: EvalConfig | None = load_config(config) if config is not None else None
 
@@ -258,6 +280,16 @@ def score_cmd(
         resolved_doc_map_path = doc_map_path or (work_dir / "doc_id_map.json")
         doc_id_map: dict[str, str] | None = (
             load_doc_id_map_json(resolved_doc_map_path) if resolved_doc_map_path.is_file() else None
+        )
+
+        resolved_gen_path = generation_traces_path or (work_dir / "generation_trace.jsonl")
+        generation_traces: list[GenerationTrace] = (
+            load_generation_traces_jsonl(resolved_gen_path) if (not no_ragas and resolved_gen_path.is_file()) else []
+        )
+
+        resolved_ragas_path = ragas_traces_path or (work_dir / "ragas_trace.jsonl")
+        ragas_samples: list[RagasSampleTrace] = (
+            load_ragas_traces_jsonl(resolved_ragas_path) if (not no_ragas and resolved_ragas_path.is_file()) else []
         )
 
         effective_metrics: list[IRMetricName]
@@ -306,6 +338,8 @@ def score_cmd(
             evidence_algorithm=ev_algorithm,
             paper_protocol_enabled=use_paper,
             bad_case_limit=bad_case_limit,
+            ragas_samples=ragas_samples,
+            generation_traces=generation_traces,
         )
         json_path, md_path = write_report_artifacts(report, output_dir or work_dir)
     except (ValidationError, ValueError, TypeError, RuntimeError, OSError) as error:
@@ -316,6 +350,221 @@ def score_cmd(
         "schema": report.schema_version,
         "dataset": report.manifest.dataset_name,
         "configs_scored": len(report.metrics_by_config),
+        "ragas_configs_scored": len(report.ragas_by_config),
+        "report_json": str(json_path),
+        "report_md": str(md_path),
+    }
+    typer.echo(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+@app.command("generate")
+def generate_cmd(
+    config: Annotated[Path, typer.Option("--config", exists=True, dir_okay=False, help="YAML config path.")],
+    work_dir: Annotated[
+        Path,
+        typer.Option("--work-dir", exists=True, file_okay=False, help="Directory holding questions & retrieval trace."),
+    ],
+    questions_path: Annotated[
+        Path | None,
+        typer.Option("--questions", exists=True, dir_okay=False, help="Override path to questions.jsonl."),
+    ] = None,
+    traces_path: Annotated[
+        Path | None,
+        typer.Option("--traces", exists=True, dir_okay=False, help="Override path to retrieval_trace.jsonl."),
+    ] = None,
+    output_path: Annotated[
+        Path | None,
+        typer.Option("--output", dir_okay=False, help="Override output path for generation_trace.jsonl."),
+    ] = None,
+    cutoffs: Annotated[
+        list[int] | None,
+        typer.Option("--cutoff", help="Repeatable cutoff K (slices from trace top_k >= K when needed)."),
+    ] = None,
+    concurrency: Annotated[
+        int | None,
+        typer.Option("--concurrency", min=1, help="Concurrent async LLM generation requests."),
+    ] = None,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume/--no-resume", help="Resume generation from an existing generation_trace.jsonl."),
+    ] = False,
+) -> None:
+    """Phase 2: generate grounded answers over saved ``retrieval_trace.jsonl`` via a fixed external LLM."""
+    try:
+        parsed = load_config(config)
+        summary = generate_answers(
+            parsed,
+            work_dir,
+            questions_path=questions_path,
+            traces_path=traces_path,
+            output_path=output_path,
+            cutoffs=list(dict.fromkeys(cutoffs)) if cutoffs else None,
+            concurrency=concurrency,
+            resume=resume,
+        )
+    except (ValidationError, ValueError, TypeError, RuntimeError, TimeoutError, OSError) as error:
+        typer.echo(f"Generation failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
+
+    typer.echo(json.dumps(summary.model_dump(mode="json"), ensure_ascii=False, indent=2))
+
+
+@app.command("score-ragas")
+def score_ragas_cmd(
+    config: Annotated[Path, typer.Option("--config", exists=True, dir_okay=False, help="YAML config path.")],
+    work_dir: Annotated[
+        Path,
+        typer.Option("--work-dir", exists=True, file_okay=False, help="Directory holding questions & retrieval trace."),
+    ],
+    questions_path: Annotated[
+        Path | None,
+        typer.Option("--questions", exists=True, dir_okay=False, help="Override path to questions.jsonl."),
+    ] = None,
+    traces_path: Annotated[
+        Path | None,
+        typer.Option("--traces", exists=True, dir_okay=False, help="Override path to retrieval_trace.jsonl."),
+    ] = None,
+    generation_traces_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--generation-traces", exists=True, dir_okay=False, help="Override path to generation_trace.jsonl."
+        ),
+    ] = None,
+    ragas_traces_path: Annotated[
+        Path | None,
+        typer.Option("--ragas-traces", dir_okay=False, help="Override output path for ragas_trace.jsonl."),
+    ] = None,
+    ingest_failures_path: Annotated[
+        Path | None,
+        typer.Option("--ingest-failures", exists=True, dir_okay=False, help="Override path to ingest_failures.json."),
+    ] = None,
+    doc_map_path: Annotated[
+        Path | None,
+        typer.Option("--doc-map", exists=True, dir_okay=False, help="Override path to doc_id_map.json."),
+    ] = None,
+    output_dir: Annotated[
+        Path | None,
+        typer.Option("--output-dir", file_okay=False, help="Directory for report.json and report.md."),
+    ] = None,
+    metrics: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--metric",
+            help=(
+                "Repeatable Ragas metric name (answer_accuracy, faithfulness, answer_relevancy, "
+                "noise_sensitivity, context_relevance, context_precision, context_recall)."
+            ),
+        ),
+    ] = None,
+    cutoffs: Annotated[
+        list[int] | None,
+        typer.Option("--cutoff", help="Repeatable cutoff K (slices from trace top_k >= K when needed)."),
+    ] = None,
+    repeats: Annotated[
+        int | None,
+        typer.Option("--repeats", min=1, max=20, help="Number of judge repeats per query to measure variance."),
+    ] = None,
+    concurrency: Annotated[
+        int | None,
+        typer.Option("--concurrency", min=1, help="Concurrent async Ragas judge calls."),
+    ] = None,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume/--no-resume", help="Resume Ragas scoring from an existing ragas_trace.jsonl."),
+    ] = False,
+    no_evidence: Annotated[
+        bool,
+        typer.Option("--no-evidence", help="Disable internal evidence-sentence diagnostics in the merged report."),
+    ] = False,
+    paper_protocol: Annotated[
+        bool | None,
+        typer.Option("--paper-protocol/--no-paper-protocol", help="Enable MultiHop-RAG paper protocol column."),
+    ] = None,
+    bad_case_limit: Annotated[
+        int,
+        typer.Option("--bad-case-limit", min=0, help="Max bad-case samples included per config."),
+    ] = 20,
+) -> None:
+    """Phase 2: score traces with Ragas 0.4.x collections, persist ``ragas_trace.jsonl``, and render reports."""
+    try:
+        parsed = load_config(config)
+        effective_ragas_metrics: list[RagasMetricName] | None = None
+        if metrics:
+            effective_ragas_metrics = RagasConfig.model_validate({"metrics": list(dict.fromkeys(metrics))}).metrics
+
+        effective_cutoffs: list[int] | None = (
+            list(dict.fromkeys(cutoffs))
+            if cutoffs
+            else (
+                list(parsed.ragas.cutoffs)
+                if parsed.ragas.cutoffs is not None
+                else (list(parsed.ir.cutoffs) if parsed.ir.cutoffs is not None else None)
+            )
+        )
+
+        out_ragas_path = ragas_traces_path or (work_dir / "ragas_trace.jsonl")
+        samples, ragas_evals, runtime_info, updated_manifest = run_ragas_evaluation(
+            parsed,
+            work_dir,
+            questions_path=questions_path,
+            traces_path=traces_path,
+            generation_traces_path=generation_traces_path,
+            ragas_trace_path=out_ragas_path,
+            ingest_failures_path=ingest_failures_path,
+            metric_names=effective_ragas_metrics,
+            cutoffs=effective_cutoffs,
+            repeats=repeats,
+            concurrency=concurrency,
+            resume=resume,
+        )
+
+        q_path = questions_path or (work_dir / "questions.jsonl")
+        t_path = traces_path or (work_dir / "retrieval_trace.jsonl")
+        g_path = generation_traces_path or (work_dir / "generation_trace.jsonl")
+        f_path = ingest_failures_path or (work_dir / "ingest_failures.json")
+        d_path = doc_map_path or (work_dir / "doc_id_map.json")
+
+        questions = load_questions_jsonl(q_path)
+        traces = load_traces_jsonl(t_path)
+        generation_traces = load_generation_traces_jsonl(g_path) if g_path.is_file() else []
+        ingest_failures = load_ingest_failures_json(f_path) if f_path.is_file() else []
+        doc_id_map = load_doc_id_map_json(d_path) if d_path.is_file() else None
+
+        ev_enabled = (not no_evidence) and parsed.evidence_diagnostics.enabled
+        use_paper = paper_protocol if paper_protocol is not None else parsed.ir.paper_protocol
+
+        report = build_report(
+            questions,
+            traces,
+            manifest=updated_manifest,
+            metric_names=parsed.ir.metrics,
+            cutoffs=effective_cutoffs,
+            ingest_failures=ingest_failures,
+            doc_id_map=doc_id_map,
+            evidence_diagnostics_enabled=ev_enabled,
+            evidence_threshold=parsed.evidence_diagnostics.threshold,
+            evidence_algorithm=parsed.evidence_diagnostics.algorithm,
+            paper_protocol_enabled=use_paper,
+            bad_case_limit=bad_case_limit,
+            ragas_evaluations=ragas_evals,
+            ragas_runtime_info=runtime_info,
+            generation_traces=generation_traces,
+        )
+        json_path, md_path = write_report_artifacts(report, output_dir or work_dir)
+    except (ValidationError, ValueError, TypeError, RuntimeError, TimeoutError, OSError) as error:
+        typer.echo(f"Ragas scoring failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
+
+    failed_samples = sum(len(entry.failed_samples) for entry in report.ragas_by_config)
+    summary = {
+        "schema": report.schema_version,
+        "dataset": report.manifest.dataset_name,
+        "ragas_version": runtime_info.ragas_version,
+        "configs_scored": len(report.metrics_by_config),
+        "ragas_configs_scored": len(report.ragas_by_config),
+        "ragas_samples": len(samples),
+        "ragas_failed_samples": failed_samples,
+        "ragas_trace_path": str(out_ragas_path),
         "report_json": str(json_path),
         "report_md": str(md_path),
     }

@@ -225,7 +225,7 @@ evidence_diagnostics:
   enabled: false
 ```
 
-> 注意：`EvalConfig` 启用了 `extra="forbid"`，禁止在配置中写入明文密钥（如 `api_key`）或 Phase 2 LLM 字段（如 `ragas` / `generation`）。
+> 注意：`EvalConfig` 启用了 `extra="forbid"`，禁止在配置中写入明文密钥（如 `api_key`）或未定义字段。Phase 2 的 `generation` 与 `ragas` 分组默认关闭（`enabled: false`），仅在运行 `kb-rag-eval generate` / `kb-rag-eval score-ragas` 时按需启用。
 
 ### 第 5 步：补齐测试并验证
 

@@ -12,24 +12,53 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pydantic configuration contracts and YAML loader for Phase 1 (non-LLM) evaluation."""
+"""Pydantic configuration contracts and YAML loader for Knowledge Base RAG evaluation."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from powercontext_eval_knowledge_base_rag.models import RetrievalMode
+from powercontext_eval_knowledge_base_rag.models import RetrievalMode, _assert_no_secret_keys
 
 AdapterName = str
 IRMetricName = Literal["recall", "precision", "mrr", "map", "hit", "ndcg"]
 EvidenceAlgorithmName = Literal["whitespace_normalized_partial_ratio"]
+LLMProviderName = Literal["openai_compatible"]
+RagasMetricName = Literal[
+    "answer_accuracy",
+    "faithfulness",
+    "answer_relevancy",
+    "noise_sensitivity",
+    "context_relevance",
+    "context_precision",
+    "context_recall",
+]
+ContextRecallReferenceSource = Literal["reference_contexts", "reference_answer"]
 
 DEFAULT_RETRIEVAL_MODES: tuple[RetrievalMode, ...] = ("fts", "vector", "hybrid")
 DEFAULT_TOP_K: tuple[int, ...] = (3, 5, 10)
 DEFAULT_IR_METRICS: tuple[IRMetricName, ...] = ("recall", "precision", "mrr", "map", "hit")
+DEFAULT_RAGAS_METRICS: tuple[RagasMetricName, ...] = ("answer_accuracy", "faithfulness")
+GENERATION_REQUIRED_RAGAS_METRICS: frozenset[RagasMetricName] = frozenset(
+    {"answer_accuracy", "faithfulness", "answer_relevancy", "noise_sensitivity"}
+)
+EMBEDDING_REQUIRED_RAGAS_METRICS: frozenset[RagasMetricName] = frozenset({"answer_relevancy"})
+DEFAULT_GENERATION_PROMPT_VERSION = "kb-rag-gen-v1"
+DEFAULT_UNANSWERABLE_RESPONSE = "Insufficient information."
+
+
+def _validate_http_endpoint_url(value: str, *, field_label: str) -> str:
+    normalized = value.strip().rstrip("/")
+    parsed = urlsplit(normalized)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"{field_label} must start with 'http://' or 'https://' and include a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{field_label} must not embed credentials in the URL")
+    return normalized
 
 
 class _StrictConfig(BaseModel):
@@ -175,12 +204,117 @@ class EvidenceDiagnosticsConfig(_StrictConfig):
     algorithm: EvidenceAlgorithmName = "whitespace_normalized_partial_ratio"
 
 
-class EvalConfig(_StrictConfig):
-    """Top-level Phase 1 (non-LLM) evaluation configuration.
+class LLMClientConfig(_StrictConfig):
+    """OpenAI-compatible LLM endpoint settings (secret-free; API key via env var)."""
 
-    Phase 1 intentionally forbids any LLM generator/judge configuration fields
-    (such as ``generation`` or ``ragas``) via ``extra="forbid"``.
-    """
+    provider: LLMProviderName = "openai_compatible"
+    model: str = Field(min_length=1)
+    base_url: str | None = None
+    base_url_env: str | None = None
+    api_key_env: str = Field(default="OPENAI_API_KEY", min_length=1)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    max_tokens: int | None = Field(default=None, ge=1)
+    timeout_seconds: float = Field(default=120.0, gt=0.0)
+    max_retries: int = Field(default=3, ge=0, le=10)
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_http_endpoint_url(value, field_label="llm.base_url")
+
+    @field_validator("extra_body")
+    @classmethod
+    def _validate_extra_body(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _assert_no_secret_keys(value, path="llm.extra_body")
+        return value
+
+
+class EmbeddingClientConfig(_StrictConfig):
+    """OpenAI-compatible embedding endpoint settings (secret-free; API key via env var)."""
+
+    provider: LLMProviderName = "openai_compatible"
+    model: str = Field(min_length=1)
+    base_url: str | None = None
+    base_url_env: str | None = None
+    api_key_env: str = Field(default="OPENAI_API_KEY", min_length=1)
+    timeout_seconds: float = Field(default=120.0, gt=0.0)
+    max_retries: int = Field(default=3, ge=0, le=10)
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_http_endpoint_url(value, field_label="embeddings.base_url")
+
+
+class GenerationConfig(_StrictConfig):
+    """Phase 2 fixed external generation LLM settings (RFC 3449 §5.3)."""
+
+    enabled: bool = False
+    llm: LLMClientConfig | None = None
+    prompt_version: str = Field(default=DEFAULT_GENERATION_PROMPT_VERSION, min_length=1)
+    concurrency: int = Field(default=4, ge=1)
+    empty_context_response: str = Field(default=DEFAULT_UNANSWERABLE_RESPONSE, min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_enabled_llm(self) -> GenerationConfig:
+        if self.enabled and self.llm is None:
+            raise ValueError("generation.llm is required when generation.enabled is true")
+        return self
+
+
+class RagasConfig(_StrictConfig):
+    """Phase 2 Ragas 0.4.x ``ragas.metrics.collections`` evaluation settings (RFC 3449 §5.3–5.4)."""
+
+    enabled: bool = False
+    metrics: list[RagasMetricName] = Field(default_factory=lambda: list(DEFAULT_RAGAS_METRICS))
+    llm: LLMClientConfig | None = None
+    embeddings: EmbeddingClientConfig | None = None
+    cutoffs: list[int] | None = None
+    repeats: int = Field(default=1, ge=1, le=20)
+    concurrency: int = Field(default=4, ge=1)
+    context_recall_reference_source: ContextRecallReferenceSource = "reference_contexts"
+    include_unanswerable_refusal: bool = True
+    unanswerable_reference_answer: str = Field(default=DEFAULT_UNANSWERABLE_RESPONSE, min_length=1)
+
+    @field_validator("metrics")
+    @classmethod
+    def _validate_metrics(cls, value: list[RagasMetricName]) -> list[RagasMetricName]:
+        if not value:
+            raise ValueError("ragas.metrics must contain at least one metric")
+        return list(dict.fromkeys(value))
+
+    @field_validator("cutoffs")
+    @classmethod
+    def _validate_cutoffs(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("ragas.cutoffs, when provided, must contain at least one positive integer")
+        for cutoff in value:
+            if cutoff < 1:
+                raise ValueError("ragas.cutoffs entries must be >= 1")
+        return list(dict.fromkeys(value))
+
+    @model_validator(mode="after")
+    def _validate_enabled_dependencies(self) -> RagasConfig:
+        if self.enabled and self.llm is None:
+            raise ValueError("ragas.llm is required when ragas.enabled is true")
+        if (
+            self.enabled
+            and any(m in EMBEDDING_REQUIRED_RAGAS_METRICS for m in self.metrics)
+            and self.embeddings is None
+        ):
+            raise ValueError("ragas.embeddings is required when 'answer_relevancy' is included in ragas.metrics")
+        return self
+
+
+class EvalConfig(_StrictConfig):
+    """Top-level Knowledge Base RAG evaluation configuration (Phase 1 + optional Phase 2)."""
 
     dataset: DatasetConfig
     server: ServerConfig
@@ -188,10 +322,31 @@ class EvalConfig(_StrictConfig):
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     ir: IRConfig = Field(default_factory=IRConfig)
     evidence_diagnostics: EvidenceDiagnosticsConfig = Field(default_factory=EvidenceDiagnosticsConfig)
+    generation: GenerationConfig = Field(default_factory=GenerationConfig)
+    ragas: RagasConfig = Field(default_factory=RagasConfig)
+
+    @model_validator(mode="after")
+    def _validate_dataset_ragas_constraints(self) -> EvalConfig:
+        if (
+            self.ragas.enabled
+            and "context_recall" in self.ragas.metrics
+            and self.dataset.adapter == "multihop_rag"
+            and self.ragas.context_recall_reference_source == "reference_answer"
+        ):
+            raise ValueError(
+                "MultiHop-RAG reference answers are 99.5% <= 3 words and must not be passed directly "
+                "to ContextRecall (RFC 3449 §5.4). Set ragas.context_recall_reference_source to "
+                "'reference_contexts' instead."
+            )
+        return self
 
     def effective_cutoffs(self) -> list[int]:
         """Return the IR evaluation cutoffs, defaulting to ``retrieval.top_k``."""
         return list(self.ir.cutoffs) if self.ir.cutoffs is not None else list(self.retrieval.top_k)
+
+    def effective_ragas_cutoffs(self) -> list[int]:
+        """Return the Phase 2 Ragas/generation cutoffs, defaulting to ``effective_cutoffs()``."""
+        return list(self.ragas.cutoffs) if self.ragas.cutoffs is not None else self.effective_cutoffs()
 
 
 def load_config(path: Path) -> EvalConfig:

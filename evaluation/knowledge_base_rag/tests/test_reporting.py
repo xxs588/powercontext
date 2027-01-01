@@ -26,12 +26,16 @@ from powercontext_eval_knowledge_base_rag.cli import app
 from powercontext_eval_knowledge_base_rag.models import (
     REPORT_SCHEMA,
     EvalQuestion,
+    GenerationTrace,
     IngestFailure,
+    RagasSampleTrace,
     RetrievalHit,
     RetrievalTrace,
     RunManifest,
+    write_generation_traces_jsonl,
     write_manifest_json,
     write_questions_jsonl,
+    write_ragas_traces_jsonl,
     write_traces_jsonl,
 )
 
@@ -227,3 +231,225 @@ def test_cli_validate_config(tmp_path: Path) -> None:
     )
     fail = runner.invoke(app, ["validate-config", "--config", str(bad_cfg)])
     assert fail.exit_code == 1
+
+
+def test_cli_score_offline_merges_saved_ragas_and_generation_traces(tmp_path: Path) -> None:
+    _seed_work_dir(tmp_path)
+
+    # Seed saved Phase 2 generation and Ragas sample traces (2 repeats).
+    write_generation_traces_jsonl(
+        [
+            GenerationTrace(
+                query_id="q1",
+                mode="hybrid",
+                top_k=5,
+                response="Acme acquired Beta Labs in 2024.",
+                prompt_version="kb-rag-gen-v1",
+                model="gpt-4o-mini",
+                latency_ms=110.0,
+                prompt_tokens=60,
+                completion_tokens=15,
+                total_tokens=75,
+            ),
+            GenerationTrace(
+                query_id="q3_fail",
+                mode="hybrid",
+                top_k=5,
+                response="Insufficient information.",
+                prompt_version="kb-rag-gen-v1",
+                model="gpt-4o-mini",
+                latency_ms=0.0,
+                total_tokens=0,
+                empty_context_short_circuit=True,
+            ),
+        ],
+        tmp_path / "generation_trace.jsonl",
+    )
+    write_ragas_traces_jsonl(
+        [
+            RagasSampleTrace(query_id="q1", mode="hybrid", top_k=5, repeat_index=0, metric="AnswerAccuracy", value=1.0),
+            RagasSampleTrace(query_id="q1", mode="hybrid", top_k=5, repeat_index=1, metric="AnswerAccuracy", value=0.8),
+            RagasSampleTrace(query_id="q2", mode="hybrid", top_k=5, repeat_index=0, metric="AnswerAccuracy", value=0.2),
+            RagasSampleTrace(query_id="q2", mode="hybrid", top_k=5, repeat_index=1, metric="AnswerAccuracy", value=0.2),
+            RagasSampleTrace(
+                query_id="q3_fail",
+                mode="hybrid",
+                top_k=5,
+                repeat_index=0,
+                metric="AnswerAccuracy",
+                value=0.0,
+                metadata={"empty_context": True},
+            ),
+            RagasSampleTrace(
+                query_id="q3_fail",
+                mode="hybrid",
+                top_k=5,
+                repeat_index=1,
+                metric="AnswerAccuracy",
+                value=0.0,
+                metadata={"empty_context": True},
+            ),
+            RagasSampleTrace(
+                query_id="q_null",
+                mode="hybrid",
+                top_k=5,
+                repeat_index=0,
+                metric="AnswerAccuracy",
+                slice_name="unanswerable",
+                value=1.0,
+            ),
+            RagasSampleTrace(
+                query_id="q_null",
+                mode="hybrid",
+                top_k=5,
+                repeat_index=1,
+                metric="AnswerAccuracy",
+                slice_name="unanswerable",
+                value=1.0,
+            ),
+        ],
+        tmp_path / "ragas_trace.jsonl",
+    )
+
+    result = runner.invoke(app, ["score", "--work-dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    cli_out = json.loads(result.stdout)
+    assert cli_out["ragas_configs_scored"] == 1
+
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert len(payload["ragas_by_config"]) == 1
+    ragas_entry = payload["ragas_by_config"][0]
+    assert ragas_entry["config_key"] == "hybrid@k=5"
+    assert ragas_entry["repeats"] == 2
+    assert ragas_entry["metrics"]["AnswerAccuracy"] == pytest.approx((0.9 + 0.2 + 0.0) / 3.0)
+    assert ragas_entry["unanswerable_slice"]["refusal_accuracy"] == pytest.approx(1.0)
+    assert "hybrid@k=5" in payload["generation_summary"]
+    assert payload["generation_summary"]["hybrid@k=5"]["total_tokens"] == 75
+
+    bad_by_id = {case["query_id"]: case for case in payload["bad_cases"]["hybrid@k=5"]}
+    assert "low_answer_accuracy" in bad_by_id["q2"]["reasons"]
+
+    md_text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "## Phase 2: Ragas Evaluation Metrics" in md_text
+    assert "### Phase 2 Refusal Accuracy" in md_text
+    assert "## Appendix C2: Phase 2 Generation Summary" in md_text
+    assert "±" in md_text
+
+    # --no-ragas excludes saved Phase 2 traces cleanly.
+    no_ragas_dir = tmp_path / "ir_only"
+    res_ir = runner.invoke(
+        app,
+        ["score", "--work-dir", str(tmp_path), "--output-dir", str(no_ragas_dir), "--no-ragas"],
+    )
+    assert res_ir.exit_code == 0, res_ir.output
+    ir_payload = json.loads((no_ragas_dir / "report.json").read_text(encoding="utf-8"))
+    assert ir_payload["ragas_by_config"] == []
+    assert ir_payload["generation_summary"] == {}
+
+
+def test_cli_generate_and_score_ragas_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_work_dir(tmp_path)
+    cfg_path = tmp_path / "phase2.yaml"
+    cfg_path.write_text(
+        """dataset:
+  adapter: multihop_rag
+server:
+  base_url: http://127.0.0.1:8123
+retrieval:
+  modes: [hybrid]
+  top_k: [5]
+generation:
+  enabled: true
+  llm:
+    model: gpt-4o-mini
+ragas:
+  enabled: true
+  metrics: [faithfulness, context_relevance]
+  llm:
+    model: gpt-4o-mini
+""",
+        encoding="utf-8",
+    )
+
+    from powercontext_eval_knowledge_base_rag import generator as gen_mod
+    from powercontext_eval_knowledge_base_rag import ragas_eval as ragas_mod
+
+    class _FakeChoiceMsg:
+        content = "Evidence: Context 1. Final answer: Acme."
+
+    class _FakeChoice:
+        message = _FakeChoiceMsg()
+
+    class _FakeUsage:
+        prompt_tokens = 40
+        completion_tokens = 12
+        total_tokens = 52
+
+    class _FakeCompletion:
+        def __init__(self) -> None:
+            self.choices = [_FakeChoice()]
+            self.usage = _FakeUsage()
+
+    class _FakeCompletionsAPI:
+        async def create(self, **kwargs: object) -> _FakeCompletion:
+            return _FakeCompletion()
+
+    class _FakeChatAPI:
+        completions = _FakeCompletionsAPI()
+
+    class _FakeAsyncClient:
+        chat = _FakeChatAPI()
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeScorerResult:
+        def __init__(self, value: float, reason: str) -> None:
+            self.value = value
+            self.reason = reason
+
+    class _FakeScorer:
+        def __init__(self, val: float) -> None:
+            self._val = val
+
+        async def ascore(self, **kwargs: object) -> _FakeScorerResult:
+            return _FakeScorerResult(self._val, "mocked")
+
+    monkeypatch.setattr(gen_mod, "create_async_openai_client", lambda cfg: _FakeAsyncClient())
+    monkeypatch.setattr(
+        ragas_mod,
+        "build_ragas_scorers",
+        lambda metric_names, **kwargs: ({m: _FakeScorer(0.85) for m in metric_names}, []),
+    )
+    monkeypatch.setattr(
+        ragas_mod,
+        "get_ragas_runtime_info",
+        lambda metric_names, **kwargs: ragas_mod.RagasRuntimeInfo(
+            ragas_version="0.4.4-mock",
+            metrics=[ragas_mod.RAGAS_METRIC_LABELS[m] for m in metric_names],
+            evaluator_provider="openai_compatible",
+            evaluator_model="gpt-4o-mini",
+            evaluator_temperature=0.0,
+            repeats=int(kwargs.get("repeats", 1)),
+        ),
+    )
+
+    gen_res = runner.invoke(app, ["generate", "--config", str(cfg_path), "--work-dir", str(tmp_path)])
+    assert gen_res.exit_code == 0, gen_res.output
+    gen_out = json.loads(gen_res.stdout)
+    assert gen_out["total_tasks"] == 4
+    assert gen_out["empty_context_short_circuit_count"] == 1
+    assert gen_out["failed_count"] == 0
+
+    ragas_res = runner.invoke(app, ["score-ragas", "--config", str(cfg_path), "--work-dir", str(tmp_path)])
+    assert ragas_res.exit_code == 0, ragas_res.output
+    ragas_out = json.loads(ragas_res.stdout)
+    assert ragas_out["ragas_configs_scored"] == 1
+    assert ragas_out["ragas_failed_samples"] == 0
+
+    report_payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert report_payload["manifest"]["ragas_version"] == "0.4.4-mock"
+    assert report_payload["ragas_by_config"][0]["metrics"]["Faithfulness"] == pytest.approx((0.85 + 0.85 + 0.0) / 3.0)
+    assert report_payload["ragas_by_config"][0]["metrics"]["ContextRelevance"] == pytest.approx(
+        (0.85 + 0.85 + 0.0) / 3.0
+    )

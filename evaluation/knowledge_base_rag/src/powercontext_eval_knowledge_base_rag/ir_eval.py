@@ -358,6 +358,41 @@ def _slice_trace_to_cutoff(trace: RetrievalTrace, cutoff: int) -> RetrievalTrace
     )
 
 
+def plan_trace_cutoffs(
+    grouped_traces: Mapping[tuple[RetrievalMode, int], Mapping[str, RetrievalTrace]],
+    cutoffs: Sequence[int] | None = None,
+) -> list[tuple[RetrievalMode, int, int]]:
+    """Build an ordered ``(mode, target_top_k, source_top_k)`` evaluation plan."""
+    if cutoffs is None:
+        sorted_keys = sorted(
+            grouped_traces.keys(),
+            key=lambda item: (_MODE_SORT_ORDER.get(item[0], 99), item[0], item[1]),
+        )
+        return [(mode, top_k, top_k) for mode, top_k in sorted_keys]
+
+    normalized_cutoffs = sorted(dict.fromkeys(int(c) for c in cutoffs))
+    if not normalized_cutoffs or any(c < 1 for c in normalized_cutoffs):
+        raise ValueError("cutoffs must contain positive integers >= 1")
+
+    top_ks_by_mode: dict[RetrievalMode, list[int]] = {}
+    for mode, top_k in grouped_traces:
+        top_ks_by_mode.setdefault(mode, []).append(top_k)
+    sorted_modes = sorted(top_ks_by_mode.keys(), key=lambda m: (_MODE_SORT_ORDER.get(m, 99), m))
+
+    eval_plan: list[tuple[RetrievalMode, int, int]] = []
+    for mode in sorted_modes:
+        available = sorted(top_ks_by_mode[mode])
+        for cutoff in normalized_cutoffs:
+            eligible = [k for k in available if k >= cutoff]
+            if not eligible:
+                raise ValueError(
+                    f"Requested cutoff K={cutoff} for mode={mode!r} exceeds available trace top_k={available}."
+                )
+            source_k = cutoff if cutoff in available else eligible[0]
+            eval_plan.append((mode, cutoff, source_k))
+    return eval_plan
+
+
 def score_retrieval_traces(
     questions: Sequence[EvalQuestion],
     traces: Sequence[RetrievalTrace],
@@ -403,31 +438,7 @@ def score_retrieval_traces(
     answerable_questions = [q for q in questions if q.has_answer]
     unanswerable_questions = [q for q in questions if not q.has_answer]
 
-    eval_plan: list[tuple[RetrievalMode, int, int]] = []
-    if cutoffs is None:
-        sorted_keys = sorted(
-            grouped_traces.keys(),
-            key=lambda item: (_MODE_SORT_ORDER.get(item[0], 99), item[0], item[1]),
-        )
-        eval_plan = [(mode, top_k, top_k) for mode, top_k in sorted_keys]
-    else:
-        normalized_cutoffs = sorted(dict.fromkeys(int(c) for c in cutoffs))
-        if not normalized_cutoffs or any(c < 1 for c in normalized_cutoffs):
-            raise ValueError("cutoffs must contain positive integers >= 1")
-        top_ks_by_mode: dict[RetrievalMode, list[int]] = {}
-        for mode, top_k in grouped_traces:
-            top_ks_by_mode.setdefault(mode, []).append(top_k)
-        sorted_modes = sorted(top_ks_by_mode.keys(), key=lambda m: (_MODE_SORT_ORDER.get(m, 99), m))
-        for mode in sorted_modes:
-            available = sorted(top_ks_by_mode[mode])
-            for cutoff in normalized_cutoffs:
-                eligible = [k for k in available if k >= cutoff]
-                if not eligible:
-                    raise ValueError(
-                        f"Requested cutoff K={cutoff} for mode={mode!r} exceeds available trace top_k={available}."
-                    )
-                source_k = cutoff if cutoff in available else eligible[0]
-                eval_plan.append((mode, cutoff, source_k))
+    eval_plan = plan_trace_cutoffs(grouped_traces, cutoffs=cutoffs)
 
     evaluations: list[IRConfigEvaluation] = []
     all_measure_labels: list[str] = []
