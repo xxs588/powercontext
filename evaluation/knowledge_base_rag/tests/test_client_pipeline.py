@@ -639,3 +639,157 @@ def test_multi_endpoint_retrieval_distributes_across_shards(tmp_path: Path, monk
     loaded = load_traces_jsonl(trace_path)
     assert len(loaded) == 4
     assert {t.query_id for t in loaded} == {"q0", "q1", "q2", "q3"}
+
+
+def test_resume_rejects_mismatched_retrieval_config_chunking_or_dataset_identity(tmp_path: Path) -> None:
+    raw_dir = _write_small_multihop_raw(tmp_path / "raw")
+    work_dir = tmp_path / "resume_mismatch_work"
+
+    base_cfg = EvalConfig(
+        dataset=DatasetConfig(adapter="multihop_rag", seed=42),
+        server=ServerConfig(base_url="http://mock.local:8123"),
+        knowledge_base=KnowledgeBaseConfig(chunking=ChunkingConfig(max_chars=240, overlap=20)),
+        retrieval=RetrievalConfig(modes=["fts"], top_k=[3], context_max_chars=None),
+    )
+    prepare_dataset(base_cfg, work_dir, source_dir=raw_dir)
+    fake_server = _FakeKBServer()
+    transport = httpx.MockTransport(fake_server.handler)
+
+    with KnowledgeBaseClient(base_cfg.server, transport=transport, max_retries=1, retry_backoff_seconds=0.0) as client:
+        summary = run_evaluation(base_cfg, work_dir, client=client, poll_interval_seconds=0.01)
+        assert summary.total_traces == 3
+
+        manifest_before = (work_dir / "manifest.json").read_text(encoding="utf-8")
+
+        # 1. Changing context_max_chars from None -> 10 must be rejected without rewriting manifest.
+        clipped_cfg = base_cfg.model_copy(
+            update={"retrieval": base_cfg.retrieval.model_copy(update={"context_max_chars": 10})}
+        )
+        with pytest.raises(ValueError, match="context_max_chars"):
+            run_evaluation(
+                clipped_cfg,
+                work_dir,
+                client=client,
+                scope_id=summary.scope_id,
+                poll_interval_seconds=0.01,
+                resume=True,
+            )
+        assert (work_dir / "manifest.json").read_text(encoding="utf-8") == manifest_before
+
+        # 2. Changing chunking config must also be rejected before touching server settings.
+        chunking_changed_cfg = base_cfg.model_copy(
+            update={"knowledge_base": KnowledgeBaseConfig(chunking=ChunkingConfig(max_chars=512, overlap=40))}
+        )
+        patch_calls_before = len(fake_server.patch_calls)
+        with pytest.raises(ValueError, match="dataset_fingerprint"):
+            run_evaluation(
+                chunking_changed_cfg,
+                work_dir,
+                client=client,
+                scope_id=summary.scope_id,
+                poll_interval_seconds=0.01,
+                resume=True,
+            )
+        assert len(fake_server.patch_calls) == patch_calls_before
+        assert (work_dir / "manifest.json").read_text(encoding="utf-8") == manifest_before
+
+        # 3. Switching to a different scope_id must be rejected.
+        with pytest.raises(ValueError, match="scope_id"):
+            run_evaluation(
+                base_cfg,
+                work_dir,
+                client=client,
+                scope_id="kb_scope_other",
+                poll_interval_seconds=0.01,
+                resume=True,
+            )
+
+        # 4. Mutating questions.jsonl (dataset identity change) must be rejected.
+        q_path = work_dir / "questions.jsonl"
+        original_questions = q_path.read_text(encoding="utf-8")
+        q_lines = original_questions.splitlines()
+        mutated_q = json.loads(q_lines[0])
+        mutated_q["question"] = "Mutated question text?"
+        q_path.write_text("\n".join([json.dumps(mutated_q, ensure_ascii=False), *q_lines[1:]]) + "\n", encoding="utf-8")
+        try:
+            with pytest.raises(ValueError, match="questions_sha256"):
+                run_evaluation(
+                    base_cfg,
+                    work_dir,
+                    client=client,
+                    scope_id=summary.scope_id,
+                    poll_interval_seconds=0.01,
+                    resume=True,
+                )
+        finally:
+            q_path.write_text(original_questions, encoding="utf-8")
+
+
+def test_resume_recovers_truncated_trailing_trace_line_and_rejects_middle_corruption(tmp_path: Path) -> None:
+    from powercontext_eval_knowledge_base_rag.models import recover_traces_jsonl
+
+    raw_dir = _write_small_multihop_raw(tmp_path / "raw")
+    work_dir = tmp_path / "resume_torn_tail_work"
+
+    cfg = EvalConfig(
+        dataset=DatasetConfig(adapter="multihop_rag", seed=42),
+        server=ServerConfig(base_url="http://mock.local:8123"),
+        retrieval=RetrievalConfig(modes=["fts"], top_k=[3]),
+    )
+    prepare_dataset(cfg, work_dir, source_dir=raw_dir)
+    fake_server = _FakeKBServer()
+    transport = httpx.MockTransport(fake_server.handler)
+
+    with KnowledgeBaseClient(cfg.server, transport=transport, max_retries=1, retry_backoff_seconds=0.0) as client:
+        summary = run_evaluation(cfg, work_dir, client=client, poll_interval_seconds=0.01)
+        assert summary.total_traces == 3
+
+        trace_path = work_dir / "retrieval_trace.jsonl"
+        full_lines = trace_path.read_text(encoding="utf-8").splitlines()
+        assert len(full_lines) == 3
+
+        # 1. Torn partial JSON at EOF (no trailing newline) is safely truncated and resumed.
+        trace_path.write_bytes((full_lines[0] + "\n" + '{"query_id": "q_torn", "mode": "fts"').encode("utf-8"))
+        resumed = run_evaluation(
+            cfg,
+            work_dir,
+            client=client,
+            scope_id=summary.scope_id,
+            poll_interval_seconds=0.01,
+            resume=True,
+        )
+        assert resumed.total_traces == 3
+        assert len(load_traces_jsonl(trace_path)) == 3
+
+        # 2. Torn multi-byte UTF-8 sequence at EOF is also cleanly truncated and resumed.
+        trace_path.write_bytes((full_lines[0] + "\n").encode("utf-8") + b'{"query_id": "q2", "text": "\xe4\xb8')
+        resumed_utf8 = run_evaluation(
+            cfg,
+            work_dir,
+            client=client,
+            scope_id=summary.scope_id,
+            poll_interval_seconds=0.01,
+            resume=True,
+        )
+        assert resumed_utf8.total_traces == 3
+        assert len(load_traces_jsonl(trace_path)) == 3
+
+        # 3. Corrupted record in the MIDDLE of the file must never be silently masked.
+        trace_path.write_text(
+            full_lines[0] + "\n" + '{"query_id": "corrupted_middle"' + "\n" + full_lines[2] + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Invalid retrieval trace"):
+            run_evaluation(
+                cfg,
+                work_dir,
+                client=client,
+                scope_id=summary.scope_id,
+                poll_interval_seconds=0.01,
+                resume=True,
+            )
+
+        # 4. Complete JSON object at EOF with invalid schema must still raise ValueError.
+        trace_path.write_text(full_lines[0] + "\n" + '{"not_a_trace": true}\n', encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid retrieval trace"):
+            recover_traces_jsonl(trace_path)

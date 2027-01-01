@@ -43,7 +43,7 @@ from powercontext_eval_knowledge_base_rag.models import (
     RunManifest,
     load_manifest_json,
     load_questions_jsonl,
-    load_traces_jsonl,
+    recover_traces_jsonl,
     write_manifest_json,
     write_questions_jsonl,
 )
@@ -163,6 +163,149 @@ def _dataset_fingerprint(manifest: RunManifest, config: EvalConfig) -> str:
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _corpus_entries_sha256(entries: Sequence[CorpusIndexEntry]) -> str:
+    payload = [[entry.doc_id, entry.relative_path, entry.sha256] for entry in entries]
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _questions_sha256(questions: Sequence[EvalQuestion]) -> str:
+    payload = [[q.query_id, q.question, q.reference_doc_ids, q.reference_contexts, q.has_answer] for q in questions]
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _build_resume_identity(
+    *,
+    dataset_fingerprint: str,
+    corpus_sha256: str,
+    questions_sha256: str,
+    scope_id: str | None,
+    chunking: Mapping[str, Any] | None,
+    embedding_model: str | None,
+    embedding_revision: str | None,
+    retrieval: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        "dataset_fingerprint": dataset_fingerprint,
+        "corpus_sha256": corpus_sha256,
+        "questions_sha256": questions_sha256,
+        "scope_id": scope_id,
+        "chunking": dict(chunking) if chunking is not None else None,
+        "embedding_model": embedding_model,
+        "embedding_revision": embedding_revision,
+        "retrieval": dict(retrieval),
+    }
+
+
+def _resume_fingerprint(identity: Mapping[str, Any]) -> str:
+    encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _collect_dict_mismatches(prefix: str, expected: Any, actual: Any) -> list[str]:
+    if expected == actual:
+        return []
+    if isinstance(expected, Mapping) and isinstance(actual, Mapping):
+        mismatches: list[str] = []
+        for key in sorted(set(expected.keys()) | set(actual.keys()), key=str):
+            child_prefix = f"{prefix}.{key}" if prefix else str(key)
+            if key not in expected:
+                mismatches.append(f"{child_prefix} (previous=<unset>, current={actual[key]!r})")
+            elif key not in actual:
+                mismatches.append(f"{child_prefix} (previous={expected[key]!r}, current=<unset>)")
+            else:
+                mismatches.extend(_collect_dict_mismatches(child_prefix, expected[key], actual[key]))
+        return mismatches
+    return [f"{prefix} (previous={expected!r}, current={actual!r})"]
+
+
+def _validate_resume_manifest(
+    manifest: RunManifest | None,
+    *,
+    expected_identity: Mapping[str, Any],
+    total_documents: int,
+    config: EvalConfig,
+    stage: str,
+) -> None:
+    """Verify existing run manifest matches the current dataset and runtime configuration."""
+    if manifest is None:
+        raise ValueError(
+            "Cannot --resume because manifest.json is missing; existing retrieval_trace.jsonl "
+            "cannot be verified against the current run configuration."
+        )
+
+    mismatches: list[str] = []
+    recorded = manifest.extra.get("resume_identity")
+
+    if isinstance(recorded, Mapping):
+        fields_to_check = ["dataset_fingerprint", "corpus_sha256", "questions_sha256", "retrieval"]
+        if stage == "full" or expected_identity.get("scope_id") is not None:
+            fields_to_check.append("scope_id")
+        if stage == "full":
+            fields_to_check.extend(["chunking", "embedding_model", "embedding_revision"])
+        for field in fields_to_check:
+            mismatches.extend(_collect_dict_mismatches(field, recorded.get(field), expected_identity.get(field)))
+    else:
+        # Legacy manifest without resume_identity: require verifiable run metadata rather than
+        # blindly skipping traces against a prepare-only or mismatched manifest.
+        has_run_provenance = bool(manifest.chunking) or bool(manifest.extra.get("scope_id"))
+        if not has_run_provenance:
+            raise ValueError(
+                "Cannot --resume because manifest.json lacks previous run provenance "
+                "(resume_identity / scope_id / chunking). Re-run without --resume to avoid "
+                "mixing incompatible retrieval traces."
+            )
+        if manifest.total_documents is not None and manifest.total_documents != total_documents:
+            mismatches.append(f"total_documents (previous={manifest.total_documents!r}, current={total_documents!r})")
+        mismatches.extend(_collect_dict_mismatches("retrieval", manifest.retrieval, expected_identity["retrieval"]))
+        recorded_scope = manifest.extra.get("scope_id")
+        if expected_identity.get("scope_id") is not None and recorded_scope is not None:
+            mismatches.extend(_collect_dict_mismatches("scope_id", recorded_scope, expected_identity["scope_id"]))
+        if stage == "preflight":
+            chunking_override = config.knowledge_base.chunking
+            if chunking_override is not None and manifest.chunking:
+                if (
+                    chunking_override.max_chars is not None
+                    and manifest.chunking.get("max_chars") != chunking_override.max_chars
+                ):
+                    mismatches.append(
+                        f"chunking.max_chars (previous={manifest.chunking.get('max_chars')!r}, "
+                        f"current={chunking_override.max_chars!r})"
+                    )
+                if (
+                    chunking_override.overlap is not None
+                    and manifest.chunking.get("overlap") != chunking_override.overlap
+                ):
+                    mismatches.append(
+                        f"chunking.overlap (previous={manifest.chunking.get('overlap')!r}, "
+                        f"current={chunking_override.overlap!r})"
+                    )
+        else:
+            mismatches.extend(_collect_dict_mismatches("chunking", manifest.chunking, expected_identity["chunking"]))
+            if manifest.embedding_model is not None or expected_identity.get("embedding_model") is not None:
+                mismatches.extend(
+                    _collect_dict_mismatches(
+                        "embedding_model", manifest.embedding_model, expected_identity.get("embedding_model")
+                    )
+                )
+            if manifest.embedding_revision is not None or expected_identity.get("embedding_revision") is not None:
+                mismatches.extend(
+                    _collect_dict_mismatches(
+                        "embedding_revision",
+                        manifest.embedding_revision,
+                        expected_identity.get("embedding_revision"),
+                    )
+                )
+
+    if mismatches:
+        details = "; ".join(mismatches)
+        raise ValueError(
+            f"Cannot --resume because existing retrieval traces do not match the current run "
+            f"configuration ({details}). Re-run without --resume or use a fresh --work-dir."
+        )
 
 
 def prepare_dataset(
@@ -624,8 +767,7 @@ def _run_retrieval_tasks(
                     doc_id_map=doc_id_map,
                     failed_doc_ids=failed_doc_ids,
                 )
-                trace_handle.write(json.dumps(trace.model_dump(mode="json"), ensure_ascii=False))
-                trace_handle.write("\n")
+                trace_handle.write(f"{json.dumps(trace.model_dump(mode='json'), ensure_ascii=False)}\n")
                 trace_handle.flush()
                 written_count += 1
         return written_count, effective_workers, len(endpoint_urls)
@@ -675,10 +817,9 @@ def _run_retrieval_tasks(
             futures = [pool.submit(_worker, task) for task in pending_tasks]
             for future in as_completed(futures):
                 trace = future.result()
-                line = json.dumps(trace.model_dump(mode="json"), ensure_ascii=False)
+                line = f"{json.dumps(trace.model_dump(mode='json'), ensure_ascii=False)}\n"
                 with write_lock:
                     trace_handle.write(line)
-                    trace_handle.write("\n")
                     trace_handle.flush()
                     written_count += 1
         return written_count, effective_workers, len(endpoint_urls)
@@ -711,9 +852,11 @@ def run_evaluation(
 
     corpus_entries = _load_corpus_index_jsonl(corpus_index_path)
     questions = load_questions_jsonl(questions_path)
+    has_existing_manifest = manifest_path.is_file()
+    existing_manifest = load_manifest_json(manifest_path) if has_existing_manifest else None
     manifest = (
-        load_manifest_json(manifest_path)
-        if manifest_path.is_file()
+        existing_manifest.model_copy(deep=True)
+        if existing_manifest is not None
         else RunManifest(
             dataset_name=config.dataset.adapter,
             total_documents=len(corpus_entries),
@@ -721,6 +864,31 @@ def run_evaluation(
     )
 
     fingerprint = _dataset_fingerprint(manifest, config)
+    corpus_sha256 = _corpus_entries_sha256(corpus_entries)
+    questions_sha256 = _questions_sha256(questions)
+    current_retrieval = config.retrieval.model_dump(mode="json")
+    trace_path = work_dir / "retrieval_trace.jsonl"
+    has_existing_trace_data = trace_path.is_file() and trace_path.stat().st_size > 0
+
+    if resume and has_existing_trace_data:
+        preflight_identity = _build_resume_identity(
+            dataset_fingerprint=fingerprint,
+            corpus_sha256=corpus_sha256,
+            questions_sha256=questions_sha256,
+            scope_id=scope_id,
+            chunking=None,
+            embedding_model=None,
+            embedding_revision=None,
+            retrieval=current_retrieval,
+        )
+        _validate_resume_manifest(
+            existing_manifest,
+            expected_identity=preflight_identity,
+            total_documents=len(corpus_entries),
+            config=config,
+            stage="preflight",
+        )
+
     corpus_root = work_dir / "corpus"
 
     owns_client = client is None
@@ -802,13 +970,53 @@ def run_evaluation(
 
         failed_doc_ids = {f.doc_id for f in ingest_failures}
         retrieval_cfg = config.retrieval
-        trace_path = work_dir / "retrieval_trace.jsonl"
         trace_path.parent.mkdir(parents=True, exist_ok=True)
 
+        resume_identity = _build_resume_identity(
+            dataset_fingerprint=fingerprint,
+            corpus_sha256=corpus_sha256,
+            questions_sha256=questions_sha256,
+            scope_id=active_scope_id,
+            chunking=effective_chunking,
+            embedding_model=emb_model,
+            embedding_revision=emb_rev,
+            retrieval=current_retrieval,
+        )
+        resume_fp = _resume_fingerprint(resume_identity)
+
         completed_keys: set[tuple[str, str, int]] = set()
-        if resume and trace_path.is_file():
-            for existing_trace in load_traces_jsonl(trace_path):
+        if resume and has_existing_trace_data:
+            _validate_resume_manifest(
+                existing_manifest,
+                expected_identity=resume_identity,
+                total_documents=len(corpus_entries),
+                config=config,
+                stage="full",
+            )
+            recovered_traces, _ = recover_traces_jsonl(trace_path)
+            for existing_trace in recovered_traces:
                 completed_keys.add((existing_trace.query_id, existing_trace.mode, existing_trace.top_k))
+
+        # Persist verified run identity before streaming traces so mid-run crashes remain
+        # strictly verifiable on subsequent --resume invocations.
+        manifest.git_commit = manifest.git_commit or _detect_git_commit()
+        manifest.chunking = effective_chunking
+        manifest.retrieval = current_retrieval
+        manifest.published_revisions = sorted(published_revisions)
+        manifest.total_documents = len(corpus_entries)
+        if emb_model:
+            manifest.embedding_model = emb_model
+        if emb_rev:
+            manifest.embedding_revision = emb_rev
+        manifest.extra["scope_id"] = active_scope_id
+        manifest.extra["upload_batch_size"] = max(1, upload_batch_size)
+        manifest.extra["resume_identity"] = resume_identity
+        manifest.extra["resume_fingerprint"] = resume_fp
+        if space_scope_id:
+            manifest.extra["space_scope_id"] = space_scope_id
+        if chunk_stats:
+            manifest.extra["chunk_stats"] = chunk_stats
+        write_manifest_json(manifest, manifest_path)
 
         pending_tasks: list[tuple[RetrievalMode, int, EvalQuestion]] = [
             (mode, top_k, question)
@@ -834,23 +1042,8 @@ def run_evaluation(
 
         total_traces = len(completed_keys) + written_count
 
-        manifest.git_commit = manifest.git_commit or _detect_git_commit()
-        manifest.chunking = effective_chunking
-        manifest.retrieval = config.retrieval.model_dump(mode="json")
-        manifest.published_revisions = sorted(published_revisions)
-        manifest.total_documents = len(corpus_entries)
-        if emb_model:
-            manifest.embedding_model = emb_model
-        if emb_rev:
-            manifest.embedding_revision = emb_rev
-        manifest.extra["scope_id"] = active_scope_id
-        manifest.extra["upload_batch_size"] = max(1, upload_batch_size)
         manifest.extra["retrieve_workers"] = effective_workers
         manifest.extra["retrieve_endpoints"] = endpoint_count
-        if space_scope_id:
-            manifest.extra["space_scope_id"] = space_scope_id
-        if chunk_stats:
-            manifest.extra["chunk_stats"] = chunk_stats
         write_manifest_json(manifest, manifest_path)
 
         return RunSummary(

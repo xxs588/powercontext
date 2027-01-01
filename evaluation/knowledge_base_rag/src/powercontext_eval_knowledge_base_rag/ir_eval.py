@@ -328,10 +328,11 @@ def _summarize_unanswerable_slice(
 def _slice_trace_to_cutoff(trace: RetrievalTrace, cutoff: int) -> RetrievalTrace:
     if trace.top_k <= cutoff:
         return trace
-    sliced_hits = list(trace.hits[:cutoff])
-    sliced_contexts = list(trace.retrieved_contexts[:cutoff])
-    # Derive document IDs from sliced hits when present so cutoff slicing stays faithful to top-K hits.
-    if sliced_hits:
+    # Derive document IDs and delivered contexts from the same sliced hit prefix so
+    # hits, retrieved_context_ids, and retrieved_contexts stay aligned even when some
+    # hits have no delivered text.
+    if trace.hits:
+        sliced_hits = list(trace.hits[:cutoff])
         sliced_doc_ids: list[str] = []
         seen: set[str] = set()
         for hit in sliced_hits:
@@ -339,8 +340,14 @@ def _slice_trace_to_cutoff(trace: RetrievalTrace, cutoff: int) -> RetrievalTrace
             if candidate and candidate not in seen:
                 seen.add(candidate)
                 sliced_doc_ids.append(candidate)
+        if any(hit.delivered_context is not None for hit in trace.hits):
+            sliced_contexts = [hit.delivered_context for hit in sliced_hits if hit.delivered_context]
+        else:
+            sliced_contexts = [hit.text for hit in sliced_hits if hit.text]
     else:
+        sliced_hits = []
         sliced_doc_ids = list(trace.retrieved_context_ids[:cutoff])
+        sliced_contexts = list(trace.retrieved_contexts[:cutoff])
     return trace.model_copy(
         update={
             "top_k": cutoff,

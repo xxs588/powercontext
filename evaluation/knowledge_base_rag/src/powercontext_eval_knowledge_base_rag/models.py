@@ -233,6 +233,62 @@ def load_traces_jsonl(path: Path) -> list[RetrievalTrace]:
     return traces
 
 
+def recover_traces_jsonl(path: Path) -> tuple[list[RetrievalTrace], int]:
+    """Load valid traces for ``--resume``, truncating only a torn trailing record.
+
+    If a process was terminated mid-write on the final line (leaving truncated UTF-8
+    or incomplete JSON at EOF), the incomplete tail is truncated back to the end of
+    the last valid line and the number of discarded bytes is returned. Any corruption
+    in earlier lines, or a syntactically valid JSON object at EOF that violates the
+    ``RetrievalTrace`` schema, still raises ``ValueError``.
+    """
+    traces: list[RetrievalTrace] = []
+    file_size = path.stat().st_size
+    valid_end_offset = 0
+    truncated_bytes = 0
+    needs_trailing_newline = False
+
+    with path.open("rb") as handle:
+        line_no = 0
+        while True:
+            raw_line = handle.readline()
+            if not raw_line:
+                break
+            line_no += 1
+            line_end = handle.tell()
+            if not raw_line.strip():
+                if raw_line.endswith(b"\n"):
+                    valid_end_offset = line_end
+                continue
+
+            try:
+                decoded = raw_line.decode("utf-8")
+                parsed = json.loads(decoded)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                trailing = handle.read()
+                if not trailing.strip():
+                    truncated_bytes = file_size - valid_end_offset
+                    break
+                raise ValueError(f"Invalid retrieval trace at {path}:{line_no}: {exc}") from exc
+
+            try:
+                traces.append(RetrievalTrace.model_validate(parsed))
+            except Exception as exc:
+                raise ValueError(f"Invalid retrieval trace at {path}:{line_no}: {exc}") from exc
+
+            valid_end_offset = line_end
+            needs_trailing_newline = not raw_line.endswith(b"\n")
+
+    if truncated_bytes > 0:
+        with path.open("r+b") as handle:
+            handle.truncate(valid_end_offset)
+    elif needs_trailing_newline and valid_end_offset > 0:
+        with path.open("ab") as handle:
+            handle.write(b"\n")
+
+    return traces, truncated_bytes
+
+
 def write_traces_jsonl(traces: Sequence[RetrievalTrace], path: Path) -> None:
     """Write retrieval traces to a UTF-8 JSONL file."""
     path.parent.mkdir(parents=True, exist_ok=True)
