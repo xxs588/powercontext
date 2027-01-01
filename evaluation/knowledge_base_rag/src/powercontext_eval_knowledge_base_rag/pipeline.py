@@ -41,6 +41,7 @@ from powercontext_eval_knowledge_base_rag.models import (
     RetrievalMode,
     RetrievalTrace,
     RunManifest,
+    load_ingest_mappings_json,
     load_manifest_json,
     load_questions_jsonl,
     recover_traces_jsonl,
@@ -568,16 +569,37 @@ def _ingest_corpus_batched(
     upload_batch_size: int,
     poll_interval_seconds: float,
     import_timeout_seconds: float,
+    resume_mappings: Mapping[str, IngestMappingEntry] | None = None,
+    checkpoint_callback: Any | None = None,
 ) -> tuple[list[IngestMappingEntry], list[IngestFailure], dict[str, str], set[int]]:
-    """Upload documents in batches and poll in-flight imports so KB workers process batches efficiently."""
+    """Upload documents in batches, checkpointing completed imports as they finish."""
     batch_size = max(1, upload_batch_size)
     outcomes: dict[str, IngestMappingEntry | IngestFailure] = {}
+    reusable = resume_mappings or {}
+
+    def persist() -> None:
+        if checkpoint_callback is not None:
+            checkpoint_callback(_materialize_ingest_outcomes(outcomes, corpus_entries))
+
+    for entry in corpus_entries:
+        mapping = reusable.get(entry.doc_id)
+        if (
+            mapping is not None
+            and mapping.relative_path == entry.relative_path
+            and mapping.status == "completed"
+            and mapping.document_id
+            and mapping.request_id
+            and mapping.published_revision is not None
+        ):
+            outcomes[entry.doc_id] = mapping
 
     for start in range(0, len(corpus_entries), batch_size):
         batch = corpus_entries[start : start + batch_size]
         pending: list[tuple[CorpusIndexEntry, str, str, float]] = []
 
         for entry in batch:
+            if entry.doc_id in outcomes:
+                continue
             file_path = _safe_corpus_path(corpus_root, entry.relative_path)
             content_bytes = file_path.read_bytes()
             idem_key = hashlib.sha256(f"{fingerprint}:{entry.doc_id}".encode()).hexdigest()[:64]
@@ -599,6 +621,7 @@ def _ingest_corpus_batched(
                     request_id=None,
                     error=str(exc),
                 )
+                persist()
 
         while pending:
             next_pending: list[tuple[CorpusIndexEntry, str, str, float]] = []
@@ -612,6 +635,7 @@ def _ingest_corpus_batched(
                         request_id=request_id,
                         error=str(exc),
                     )
+                    persist()
                     continue
 
                 state = str(status.get("state") or "")
@@ -627,6 +651,7 @@ def _ingest_corpus_batched(
                         published_revision=rev_int,
                         status="completed",
                     )
+                    persist()
                 elif state == "failed":
                     error_msg = str(status.get("error") or f"import ended in state={state!r}")
                     outcomes[entry.doc_id] = IngestFailure(
@@ -635,6 +660,7 @@ def _ingest_corpus_batched(
                         request_id=request_id,
                         error=error_msg,
                     )
+                    persist()
                 elif time.monotonic() >= deadline:
                     timeout_err = ImportTimeoutError(
                         f"Import request {request_id!r} in scope {scope_id!r} timed out after "
@@ -646,19 +672,30 @@ def _ingest_corpus_batched(
                         request_id=request_id,
                         error=str(timeout_err),
                     )
+                    persist()
                 else:
                     next_pending.append((entry, request_id, uploaded_doc_id, deadline))
             pending = next_pending
             if pending:
                 time.sleep(max(0.01, poll_interval_seconds))
 
+    mappings, ingest_failures, doc_id_map, published_revisions = _materialize_ingest_outcomes(outcomes, corpus_entries)
+    return mappings, ingest_failures, doc_id_map, published_revisions
+
+
+def _materialize_ingest_outcomes(
+    outcomes: Mapping[str, IngestMappingEntry | IngestFailure],
+    corpus_entries: Sequence[CorpusIndexEntry],
+) -> tuple[list[IngestMappingEntry], list[IngestFailure], dict[str, str], set[int]]:
     mappings: list[IngestMappingEntry] = []
     ingest_failures: list[IngestFailure] = []
     doc_id_map: dict[str, str] = {}
     published_revisions: set[int] = set()
 
     for entry in corpus_entries:
-        outcome = outcomes[entry.doc_id]
+        outcome = outcomes.get(entry.doc_id)
+        if outcome is None:
+            continue
         if isinstance(outcome, IngestMappingEntry):
             mappings.append(outcome)
             if outcome.published_revision is not None:
@@ -869,8 +906,10 @@ def run_evaluation(
     current_retrieval = config.retrieval.model_dump(mode="json")
     trace_path = work_dir / "retrieval_trace.jsonl"
     has_existing_trace_data = trace_path.is_file() and trace_path.stat().st_size > 0
+    mapping_path = work_dir / "doc_id_map.json"
+    has_existing_mapping_data = resume and mapping_path.is_file()
 
-    if resume and has_existing_trace_data:
+    if resume and (has_existing_trace_data or has_existing_mapping_data):
         preflight_identity = _build_resume_identity(
             dataset_fingerprint=fingerprint,
             corpus_sha256=corpus_sha256,
@@ -896,6 +935,17 @@ def run_evaluation(
     try:
         space_scope_id: str | None = None
         active_scope_id = scope_id
+        existing_mappings: dict[str, IngestMappingEntry] = {}
+        if has_existing_mapping_data:
+            existing_mappings = {item.doc_id: item for item in load_ingest_mappings_json(mapping_path)}
+            recorded_scope = existing_manifest.extra.get("scope_id") if existing_manifest is not None else None
+            if active_scope_id is None and recorded_scope:
+                active_scope_id = str(recorded_scope)
+            elif active_scope_id is None and existing_mappings:
+                raise ValueError(
+                    "Cannot --resume ingestion because the checkpoint has no recorded scope_id; "
+                    "pass --scope-id explicitly or start a fresh work directory."
+                )
         if active_scope_id is None:
             default_space = active_client.get_default_space()
             if default_space.get("available", True) and default_space.get("space_scope_id"):
@@ -934,6 +984,62 @@ def run_evaluation(
             effective_chunking["settings_version"] = int(settings_version)
         emb_model, emb_rev = _extract_embedding_metadata(settings_row)
 
+        resume_identity = _build_resume_identity(
+            dataset_fingerprint=fingerprint,
+            corpus_sha256=corpus_sha256,
+            questions_sha256=questions_sha256,
+            scope_id=active_scope_id,
+            chunking=effective_chunking,
+            embedding_model=emb_model,
+            embedding_revision=emb_rev,
+            retrieval=current_retrieval,
+        )
+        resume_fp = _resume_fingerprint(resume_identity)
+
+        if resume and (has_existing_trace_data or has_existing_mapping_data):
+            _validate_resume_manifest(
+                existing_manifest,
+                expected_identity=resume_identity,
+                total_documents=len(corpus_entries),
+                config=config,
+                stage="full",
+            )
+
+        manifest.git_commit = manifest.git_commit or _detect_git_commit()
+        manifest.chunking = effective_chunking
+        manifest.retrieval = current_retrieval
+        manifest.total_documents = len(corpus_entries)
+        if emb_model:
+            manifest.embedding_model = emb_model
+        if emb_rev:
+            manifest.embedding_revision = emb_rev
+        manifest.extra["scope_id"] = active_scope_id
+        manifest.extra["upload_batch_size"] = max(1, upload_batch_size)
+        manifest.extra["resume_identity"] = resume_identity
+        manifest.extra["resume_fingerprint"] = resume_fp
+        if space_scope_id:
+            manifest.extra["space_scope_id"] = space_scope_id
+        write_manifest_json(manifest, manifest_path)
+
+        def persist_ingest_checkpoint(
+            state: tuple[list[IngestMappingEntry], list[IngestFailure], dict[str, str], set[int]],
+        ) -> None:
+            checkpoint_mappings, checkpoint_failures, _, _ = state
+            temporary_mapping = mapping_path.with_suffix(".json.tmp")
+            temporary_failures = (work_dir / "ingest_failures.json").with_suffix(".json.tmp")
+            temporary_mapping.write_text(
+                json.dumps([item.model_dump(mode="json") for item in checkpoint_mappings], ensure_ascii=False, indent=2)
+                + "\n",
+                encoding="utf-8",
+            )
+            temporary_failures.write_text(
+                json.dumps([item.model_dump(mode="json") for item in checkpoint_failures], ensure_ascii=False, indent=2)
+                + "\n",
+                encoding="utf-8",
+            )
+            temporary_mapping.replace(mapping_path)
+            temporary_failures.replace(work_dir / "ingest_failures.json")
+
         mappings, ingest_failures, doc_id_map, published_revisions = _ingest_corpus_batched(
             active_client,
             active_scope_id,
@@ -943,6 +1049,8 @@ def run_evaluation(
             upload_batch_size=upload_batch_size,
             poll_interval_seconds=poll_interval_seconds,
             import_timeout_seconds=import_timeout_seconds,
+            resume_mappings=existing_mappings,
+            checkpoint_callback=persist_ingest_checkpoint,
         )
 
         # Persist mapping and ingest failures immediately after upload phase.
@@ -972,48 +1080,13 @@ def run_evaluation(
         retrieval_cfg = config.retrieval
         trace_path.parent.mkdir(parents=True, exist_ok=True)
 
-        resume_identity = _build_resume_identity(
-            dataset_fingerprint=fingerprint,
-            corpus_sha256=corpus_sha256,
-            questions_sha256=questions_sha256,
-            scope_id=active_scope_id,
-            chunking=effective_chunking,
-            embedding_model=emb_model,
-            embedding_revision=emb_rev,
-            retrieval=current_retrieval,
-        )
-        resume_fp = _resume_fingerprint(resume_identity)
-
         completed_keys: set[tuple[str, str, int]] = set()
         if resume and has_existing_trace_data:
-            _validate_resume_manifest(
-                existing_manifest,
-                expected_identity=resume_identity,
-                total_documents=len(corpus_entries),
-                config=config,
-                stage="full",
-            )
             recovered_traces, _ = recover_traces_jsonl(trace_path)
             for existing_trace in recovered_traces:
                 completed_keys.add((existing_trace.query_id, existing_trace.mode, existing_trace.top_k))
 
-        # Persist verified run identity before streaming traces so mid-run crashes remain
-        # strictly verifiable on subsequent --resume invocations.
-        manifest.git_commit = manifest.git_commit or _detect_git_commit()
-        manifest.chunking = effective_chunking
-        manifest.retrieval = current_retrieval
         manifest.published_revisions = sorted(published_revisions)
-        manifest.total_documents = len(corpus_entries)
-        if emb_model:
-            manifest.embedding_model = emb_model
-        if emb_rev:
-            manifest.embedding_revision = emb_rev
-        manifest.extra["scope_id"] = active_scope_id
-        manifest.extra["upload_batch_size"] = max(1, upload_batch_size)
-        manifest.extra["resume_identity"] = resume_identity
-        manifest.extra["resume_fingerprint"] = resume_fp
-        if space_scope_id:
-            manifest.extra["space_scope_id"] = space_scope_id
         if chunk_stats:
             manifest.extra["chunk_stats"] = chunk_stats
         write_manifest_json(manifest, manifest_path)

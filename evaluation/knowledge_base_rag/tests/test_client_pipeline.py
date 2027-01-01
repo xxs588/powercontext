@@ -443,6 +443,65 @@ def test_resume_reuses_completed_ingestion_mappings(tmp_path: Path) -> None:
     assert all(item["request_id"] and item["published_revision"] == 1 for item in mappings)
 
 
+def test_resume_rejects_changed_dataset_identity_before_upload(tmp_path: Path) -> None:
+    raw_dir = _write_small_multihop_raw(tmp_path / "raw")
+    work_dir = tmp_path / "work"
+    cfg = EvalConfig(
+        dataset=DatasetConfig(adapter="multihop_rag", seed=42),
+        server=ServerConfig(base_url="http://mock.local:8123"),
+        retrieval=RetrievalConfig(modes=["fts"], top_k=[3]),
+    )
+    fake_server = _FakeKBServer()
+    transport = httpx.MockTransport(fake_server.handler)
+
+    with KnowledgeBaseClient(cfg.server, transport=transport, retry_backoff_seconds=0.0) as client:
+        prepare_dataset(cfg, work_dir, source_dir=raw_dir)
+        first = run_evaluation(cfg, work_dir, client=client, inspect_chunks_sample=0, poll_interval_seconds=0.01)
+        changed = cfg.model_copy(deep=True)
+        changed.retrieval.top_k = [5]
+
+        with pytest.raises(ValueError, match="current run configuration"):
+            run_evaluation(
+                changed,
+                work_dir,
+                client=client,
+                scope_id=first.scope_id,
+                inspect_chunks_sample=0,
+                poll_interval_seconds=0.01,
+                resume=True,
+            )
+
+    assert fake_server.upload_calls == 3
+
+
+def test_legacy_flat_doc_map_is_not_reused_for_resume(tmp_path: Path) -> None:
+    raw_dir = _write_small_multihop_raw(tmp_path / "raw")
+    work_dir = tmp_path / "work"
+    cfg = EvalConfig(
+        dataset=DatasetConfig(adapter="multihop_rag", seed=42),
+        server=ServerConfig(base_url="http://mock.local:8123"),
+        retrieval=RetrievalConfig(modes=["fts"], top_k=[3]),
+    )
+    fake_server = _FakeKBServer()
+    transport = httpx.MockTransport(fake_server.handler)
+
+    with KnowledgeBaseClient(cfg.server, transport=transport, retry_backoff_seconds=0.0) as client:
+        prepare_dataset(cfg, work_dir, source_dir=raw_dir)
+        first = run_evaluation(cfg, work_dir, client=client, inspect_chunks_sample=0, poll_interval_seconds=0.01)
+        (work_dir / "doc_id_map.json").write_text(json.dumps({"legacy-server-id": "legacy-doc-id"}), encoding="utf-8")
+        run_evaluation(
+            cfg,
+            work_dir,
+            client=client,
+            scope_id=first.scope_id,
+            inspect_chunks_sample=0,
+            poll_interval_seconds=0.01,
+            resume=True,
+        )
+
+    assert fake_server.upload_calls == 6
+
+
 def test_assemble_delivered_contexts_respects_context_max_chars_and_expansion() -> None:
     raw_hits = [
         {
