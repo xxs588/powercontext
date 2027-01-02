@@ -77,6 +77,54 @@ Use `--source-dir <path>` on `prepare` or `run-all` if raw dataset files are alr
 DuReader, the directory must contain `corpus/`, `queries/`, and `data/` Parquet files. Without `--source-dir`, the
 adapter downloads its pinned revision into the run work directory.
 
+CRUD-RAG is a Phase 2 Chinese generation extension rather than a Phase 1
+document IR track. Its adapter expects a local CRUD-RAG checkout, or its
+`data/` directory, containing `crud_split/split_merged.json` and `80000_docs/`.
+Each news article becomes one Markdown document. The observed source shard uses
+one article per non-empty LF-delimited record; verify this format for other
+shards before including them. The published split contains Create, Read, Update,
+and Delete task families, but it does not provide a stable corpus-to-question
+qrels mapping for this shared runner. The adapter supports the Read/QA task
+family and retains its reference answers for generation and Ragas scoring; it
+leaves document qrels empty.
+
+The first supported configuration is the Read/QA smoke track:
+
+```bash
+uv run --project evaluation --extra knowledge-base-rag kb-rag-eval prepare \
+  --config evaluation/knowledge_base_rag/configs/crud_rag_read_smoke.yaml \
+  --work-dir .artifacts/kb-eval/crud_rag_read \
+  --source-dir /path/to/CRUD_RAG
+
+uv run --project evaluation --extra knowledge-base-rag kb-rag-eval run \
+  --config evaluation/knowledge_base_rag/configs/crud_rag_read_smoke.yaml \
+  --work-dir .artifacts/kb-eval/crud_rag_read
+
+# Configure the generator and judge models and their environment credentials first.
+uv run --project evaluation --extra knowledge-base-rag --extra knowledge-base-rag-llm kb-rag-eval generate \
+  --config evaluation/knowledge_base_rag/configs/crud_rag_read_smoke.yaml \
+  --work-dir .artifacts/kb-eval/crud_rag_read
+
+uv run --project evaluation --extra knowledge-base-rag --extra knowledge-base-rag-llm kb-rag-eval score-ragas \
+  --config evaluation/knowledge_base_rag/configs/crud_rag_read_smoke.yaml \
+  --work-dir .artifacts/kb-eval/crud_rag_read
+```
+
+A sampled background corpus does not guarantee that the news needed to answer a
+question is present. Treat this configuration as a pipeline smoke test, not a
+quality baseline. Before a baseline, establish and record the corpus construction,
+excluded cases, dataset revision and data license. Other task families are not
+supported by this adapter.
+
+The shared report currently renders zero-valued document IR metrics when no
+questions have document qrels. These values are unavailable for CRUD-RAG and must
+not be interpreted as retrieval scores; use the Ragas section for generation.
+
+The resume contract below applies to an unchanged prepared corpus and question
+set. Increasing the sample or adding source shards changes the dataset identity;
+do not reuse retrieval or generation traces from the smaller corpus as full-corpus
+results. Incremental corpus expansion is not currently supported by `--resume`.
+
 If an ingestion run is interrupted, restart `run` with `--resume` and the same `--work-dir`. The runner records the
 resume identity before ingestion starts and checks the dataset, corpus, questions, scope, effective chunking,
 embedding metadata, and retrieval configuration before reusing any prior state. If the previous manifest recorded a

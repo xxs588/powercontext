@@ -2,7 +2,7 @@
 
 本文档面向使用和扩展 `evaluation/knowledge_base_rag/`（Phase 1 无 LLM 检索评测套件）的开发者，说明：
 
-1. 如何运行内置数据集（`multihop_rag`、`dureader_retrieval`）；
+1. 如何运行内置数据集（`multihop_rag`、`dureader_retrieval`、`crud_rag`）；
 2. 如何选择抽样口径与多截断参数（避免大语料入库过慢或指标漂移）；
 3. 如何为新的公开/自定义数据集编写、注册并验证 `DatasetAdapter`。
 
@@ -22,6 +22,7 @@ uv run --project evaluation --extra knowledge-base-rag kb-rag-eval list-adapters
 | --- | --- | --- | --- | --- | --- | --- |
 | `multihop_rag` | 英文 | 609 篇 / 2,556 题 | 多文档（2–4 篇/题） | 是 | 是（301 题） | 全量或 `sample_docs` |
 | `dureader_retrieval` | 中文 | 100,001 段 / 2,000 题 | 段落级（支持分级相关度） | 否 | 否 | `sample_queries` + `background_pool_size` |
+| `crud_rag` | 中文 | 约 8 万篇新闻 / 多任务 | 生成参考答案（无稳定文档 qrels） | 否 | 否 | 本地 `source_dir` + Read 子集 `sample_queries` |
 
 ### 2. 快速运行示例
 
@@ -57,6 +58,7 @@ uv run --project evaluation --extra knowledge-base-rag kb-rag-eval run \
 
 - **`multihop_rag`**：`--source-dir` 下需包含 `corpus.json`、`MultiHopRAG.json`。
 - **其他数据集（如 `dureader_retrieval` 等）**：按对应 Adapter 的本地文件布局放入 `--source-dir` 即可。
+- **`crud_rag`**：`--source-dir` 下需包含 `crud_split/split_merged.json` 和 `80000_docs/documents_dup_part_*`，也支持仓库根目录。CRUD-RAG 先接入 Read/QA 生成轨道；公开 split 不提供稳定的 corpus-to-question 文档 qrels，报告中的零值文档 IR 指标不可作为检索分数。
 
 ```bash
 uv run --project evaluation --extra knowledge-base-rag kb-rag-eval prepare \

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from powercontext_eval_knowledge_base_rag.adapters import (
     AdapterCapabilities,
+    CRUDRAGAdapter,
     DatasetAdapter,
     MultiHopRAGAdapter,
     PreparedDataset,
@@ -111,6 +112,7 @@ __all__ = [
     "REPORT_SCHEMA",
     "TRACE_SCHEMA",
     "AdapterCapabilities",
+    "CRUDRAGAdapter",
     "CorpusDocument",
     "CorpusIndexEntry",
     "DatasetAdapter",
