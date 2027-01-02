@@ -333,8 +333,10 @@ def _ensure_builtin_adapters() -> None:
     global _BUILTINS_REGISTERED
     if _BUILTINS_REGISTERED:
         return
+    from powercontext_eval_knowledge_base_rag.adapters.crud_rag import CRUDRAGAdapter
     from powercontext_eval_knowledge_base_rag.adapters.multihop_rag import MultiHopRAGAdapter
 
+    _ADAPTER_REGISTRY.setdefault("crud_rag", CRUDRAGAdapter)
     _ADAPTER_REGISTRY.setdefault("multihop_rag", MultiHopRAGAdapter)
     dr_module_name = "powercontext_eval_knowledge_base_rag.adapters.dureader_retrieval"
     if importlib.util.find_spec(dr_module_name) is not None:

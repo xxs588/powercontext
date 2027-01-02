@@ -65,7 +65,7 @@ class _StrictConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-KNOWN_ADAPTER_NAMES: frozenset[str] = frozenset({"multihop_rag", "dureader_retrieval"})
+KNOWN_ADAPTER_NAMES: frozenset[str] = frozenset({"crud_rag", "multihop_rag", "dureader_retrieval"})
 
 
 class DatasetConfig(_StrictConfig):

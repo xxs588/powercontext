@@ -30,10 +30,12 @@ from powercontext_eval_knowledge_base_rag.adapters.base import (
     sha256_bytes,
     sha256_file,
 )
+from powercontext_eval_knowledge_base_rag.adapters.crud_rag import CRUDRAGAdapter
 from powercontext_eval_knowledge_base_rag.adapters.multihop_rag import MultiHopRAGAdapter
 
 __all__ = [
     "AdapterCapabilities",
+    "CRUDRAGAdapter",
     "DatasetAdapter",
     "MultiHopRAGAdapter",
     "PreparedDataset",
